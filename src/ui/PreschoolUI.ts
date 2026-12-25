@@ -382,6 +382,14 @@ export class PreschoolUI {
     this.postcardModalEl.classList.remove('hidden');
   }
 
+  public syncSelection(): void {
+    this.refreshSelectionUI();
+  }
+
+  public syncTimeOfDay(tod: TimeOfDay): void {
+    this.updateTimeOfDayIcon(tod);
+  }
+
   private refreshSelectionUI(): void {
     const toolBtns = this.hudEl.querySelectorAll<HTMLButtonElement>('.tool-btn');
     toolBtns.forEach((b) => {

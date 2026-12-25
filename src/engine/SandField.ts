@@ -265,10 +265,11 @@ export class SandField {
           vec4 texelRoughness = texture2D(roughnessMap, vSandWorldPos.xz * 0.88);
           roughnessFactor *= texelRoughness.g;
           float wState = texture2D(uSandStateTex, clamp(vFieldUv, 0.001, 0.999)).r;
-          // Damp sculpted castle sand (wState ~0.5-0.75) stays authentically matte-granular (0.62),
-          // while water-saturated shoreline swash sand (wState > 0.82) gets glassy sky-mirror sheen!
-          float dampRough = mix(clamp(roughnessFactor, 0.82, 0.96), 0.62, smoothstep(0.12, 0.72, wState));
-          roughnessFactor = mix(dampRough, 0.17, smoothstep(0.80, 0.98, wState));
+          // Damp sculpted sand & sloped banks stay authentically matte-granular (0.64-0.78),
+          // reserving glassy sky-mirror sheen ONLY for flat saturated shoreline swash (wState > 0.86 & flat slope)!
+          float flatShore = smoothstep(0.78, 0.95, normalize(vSandWorldNorm).y);
+          float dampRough = mix(clamp(roughnessFactor, 0.84, 0.96), 0.66, smoothstep(0.12, 0.72, wState));
+          roughnessFactor = mix(dampRough, 0.22, smoothstep(0.84, 0.98, wState) * flatShore);
           `
         )
         .replace(
@@ -305,13 +306,14 @@ export class SandField {
           float sunVis = smoothstep(0.05, 0.25, uSunDir.y) * max(dot(vSandWorldNorm, normalize(uSunDir)), 0.0);
           gl_FragColor.rgb += vec3(1.0, 0.95, 0.80) * glint * dryMask * sunVis * 0.48;
 
-          // Subtle bioluminescent wet-shoreline sparkle strictly near the ocean tide & moat waterline!
+          // Subtle bioluminescent wet-shoreline sparkle strictly on flat wet shoreline sand (no vertical streaks!)
           if (uBiolum > 0.02) {
-            float nearWaterY = 1.0 - smoothstep(0.28, 0.62, vSandWorldPos.y);
-            float shoreBand = smoothstep(0.45, 0.95, stEnd.r) * nearWaterY * (1.0 - smoothstep(0.14, 0.55, stEnd.b));
+            float nearWaterY = 1.0 - smoothstep(0.24, 0.56, vSandWorldPos.y);
+            float flatMask = smoothstep(0.72, 0.94, normalize(vSandWorldNorm).y);
+            float shoreBand = smoothstep(0.50, 0.95, stEnd.r) * nearWaterY * flatMask * (1.0 - smoothstep(0.14, 0.55, stEnd.b));
             float bioPulse = 0.55 + 0.45 * sin(uTime * 2.4 + vSandWorldPos.x * 1.3 + vSandWorldPos.z * 2.1);
-            float bioGrain = smoothstep(0.84, 0.995, gRnd1);
-            gl_FragColor.rgb += vec3(0.08, 0.78, 1.0) * shoreBand * (0.12 + 0.58 * bioGrain) * bioPulse * uBiolum;
+            float bioGrain = smoothstep(0.85, 0.995, gRnd1);
+            gl_FragColor.rgb += vec3(0.08, 0.72, 0.95) * shoreBand * (0.06 + 0.38 * bioGrain) * bioPulse * uBiolum;
           }
 
           #include <dithering_fragment>
@@ -433,6 +435,42 @@ export class SandField {
     const ix = THREE.MathUtils.clamp(Math.round(this.worldToIndexFloat(wx)), 0, N - 1);
     const iz = THREE.MathUtils.clamp(Math.round(this.worldToIndexFloat(wz)), 0, N - 1);
     return this.baseHeight[iz * N + ix];
+  }
+
+  public getNormalAt(wx: number, wz: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const eps = this.cellSize;
+    const dhdx = (this.getHeightAt(wx + eps, wz) - this.getHeightAt(wx - eps, wz)) / (2 * eps);
+    const dhdz = (this.getHeightAt(wx, wz + eps) - this.getHeightAt(wx, wz - eps)) / (2 * eps);
+    return out.set(-dhdx, 1.0, -dhdz).normalize();
+  }
+
+  /** Runs immediate physical angle-of-repose relaxation so slopes NEVER form sheer 85° vertical mud walls! */
+  public relaxSlopes(wx: number, wz: number, radius: number, iterations = 6): void {
+    const { minX, maxX, minZ, maxZ } = this.getBrushBounds(wx, wz, radius);
+    const N = this.gridSize;
+    const dryMax = this.cellSize * 0.72; // ~36 deg natural dry sand bank
+    const dampMax = this.cellSize * 1.05; // ~46 deg natural damp sand bank
+
+    for (let iter = 0; iter < iterations; iter++) {
+      for (let iz = minZ; iz <= maxZ; iz++) {
+        for (let ix = minX; ix <= maxX; ix++) {
+          const idx = iz * N + ix;
+          const h = this.height[idx];
+          const maxDiff = THREE.MathUtils.lerp(dryMax, dampMax, this.wetness[idx]);
+          const neighbors = [idx - 1, idx + 1, idx - N, idx + N];
+          for (let k = 0; k < 4; k++) {
+            const nIdx = neighbors[k];
+            const diff = h - this.height[nIdx];
+            if (diff > maxDiff) {
+              const transfer = (diff - maxDiff) * 0.34;
+              this.height[idx] -= transfer;
+              this.height[nIdx] += transfer;
+            }
+          }
+        }
+      }
+    }
+    this.markDirty(minX - 1, maxX + 1, minZ - 1, maxZ + 1);
   }
 
   public getWaterSurfaceAt(wx: number, wz: number): number {
@@ -729,139 +767,66 @@ export class SandField {
 
         if (moldId === 'tower') {
           const r = Math.hypot(lx, lz);
-          if (r < 1.62) {
-            const talus = THREE.MathUtils.smoothstep(1.62, 1.02, r) * 0.22;
-            const body = THREE.MathUtils.smoothstep(1.16, 0.88, r) * 1.02;
-            const ang = Math.atan2(lz, lx);
-            // Crisp organically beveled battlements around the turret crown!
-            const crenel = THREE.MathUtils.smoothstep(-0.08, 0.14, Math.sin(ang * 8));
-            const rimMask = THREE.MathUtils.smoothstep(0.54, 0.64, r) * THREE.MathUtils.smoothstep(1.0, 0.86, r);
-            const cup = THREE.MathUtils.smoothstep(0.64, 0.44, r) * -0.14;
-            const doorMask =
-              THREE.MathUtils.smoothstep(0.32, 0.16, Math.abs(lx)) *
-              THREE.MathUtils.smoothstep(0.55, 0.85, lz) *
-              THREE.MathUtils.smoothstep(1.28, 0.92, lz);
-
-            shapeH = Math.max(0, talus + body + rimMask * crenel * 0.28 + cup - doorMask * 0.42 + crumble);
-            det = rimMask * crenel * 0.42 - doorMask * 0.85;
-            blendWeight = THREE.MathUtils.smoothstep(1.62, 1.15, r);
+          if (r < 1.68) {
+            // Smooth damp sand foundation skirt merging seamlessly into the sculpted sand tower crown!
+            shapeH = THREE.MathUtils.smoothstep(1.68, 0.92, r) * 0.36 + crumble;
+            det = 0.22;
+            blendWeight = THREE.MathUtils.smoothstep(1.68, 1.12, r);
           }
         } else if (moldId === 'keep') {
-          const ax = Math.abs(lx);
-          const az = Math.abs(lz);
-          const box = Math.max(ax, az);
-          if (box < 2.28) {
-            const talus = THREE.MathUtils.smoothstep(2.28, 1.58, box) * 0.22;
-            const keepWall = THREE.MathUtils.smoothstep(1.62, 1.28, box) * 0.96;
-            const courtyard = THREE.MathUtils.smoothstep(1.12, 0.82, box) * -0.14;
-
-            // 4 crisp taller crenellated corner turrets!
-            const cx = ax - 1.26;
-            const cz = az - 1.26;
-            const cornerR = Math.hypot(cx, cz);
-            const cornerTurret = THREE.MathUtils.smoothstep(0.62, 0.36, cornerR) * 0.64;
-            const cAng = Math.atan2(cz, cx);
-            const cMerlon =
-              THREE.MathUtils.smoothstep(0.22, 0.32, cornerR) *
-              THREE.MathUtils.smoothstep(0.54, 0.4, cornerR) *
-              THREE.MathUtils.smoothstep(-0.08, 0.16, Math.sin(cAng * 6)) *
-              0.22;
-
-            // Central grand raised citadel tower with battlements
-            const centerR = Math.hypot(lx, lz);
-            const centralSpire = THREE.MathUtils.smoothstep(0.82, 0.52, centerR) * 0.68;
-            const centerMerlon =
-              THREE.MathUtils.smoothstep(0.34, 0.44, centerR) *
-              THREE.MathUtils.smoothstep(0.68, 0.54, centerR) *
-              THREE.MathUtils.smoothstep(-0.08, 0.16, Math.sin(Math.atan2(lz, lx) * 8)) *
-              0.24;
-
-            // Deep arched gateway on +Z
-            const gateMask =
-              THREE.MathUtils.smoothstep(0.42, 0.2, ax) *
-              THREE.MathUtils.smoothstep(0.92, 1.26, lz) *
-              THREE.MathUtils.smoothstep(1.85, 1.4, lz);
-
-            shapeH = Math.max(
-              0,
-              talus + keepWall + courtyard + cornerTurret + cMerlon + centralSpire + centerMerlon - gateMask * 0.55 + crumble
-            );
-            det = 0.26 - gateMask * 0.9;
-            blendWeight = THREE.MathUtils.smoothstep(2.28, 1.65, box);
+          const box = Math.max(Math.abs(lx), Math.abs(lz));
+          if (box < 2.65) {
+            // Wide smooth supporting sand shelf so all 4 corner turrets stay solidly grounded!
+            shapeH = THREE.MathUtils.smoothstep(2.65, 1.65, box) * 0.44 + crumble;
+            det = 0.24;
+            blendWeight = THREE.MathUtils.smoothstep(2.65, 1.85, box);
           }
         } else if (moldId === 'wall') {
           const ax = Math.abs(lx);
           const az = Math.abs(lz);
-          if (ax < 2.3 && az < 1.1) {
-            const talus = THREE.MathUtils.smoothstep(2.3, 1.7, ax) * THREE.MathUtils.smoothstep(1.1, 0.52, az) * 0.2;
-            const rampart = THREE.MathUtils.smoothstep(1.95, 1.55, ax) * THREE.MathUtils.smoothstep(0.75, 0.38, az) * 0.72;
-            const crenelMask =
-              THREE.MathUtils.smoothstep(1.75, 1.5, ax) *
-              THREE.MathUtils.smoothstep(0.16, 0.26, az) *
-              THREE.MathUtils.smoothstep(0.56, 0.42, az);
-            const merlon = THREE.MathUtils.smoothstep(-0.1, 0.25, Math.sin(lx * 7.8)) * 0.16;
-            shapeH = Math.max(0, talus + rampart + crenelMask * merlon + crumble);
-            det = crenelMask * 0.3;
-            blendWeight = THREE.MathUtils.smoothstep(2.3, 1.75, ax) * THREE.MathUtils.smoothstep(1.1, 0.65, az);
+          if (ax < 2.25 && az < 1.05) {
+            shapeH =
+              THREE.MathUtils.smoothstep(2.25, 1.6, ax) * THREE.MathUtils.smoothstep(1.05, 0.48, az) * 0.28 + crumble;
+            det = 0.2;
+            blendWeight = THREE.MathUtils.smoothstep(2.25, 1.7, ax) * THREE.MathUtils.smoothstep(1.05, 0.62, az);
           }
         } else if (moldId === 'pyramid') {
           const box = Math.max(Math.abs(lx), Math.abs(lz));
-          if (box < 2.2) {
-            const raw = Math.max(0, 1 - box / 2.08);
-            const steps = 4;
-            const stepped =
-              (Math.floor(raw * steps) + THREE.MathUtils.smoothstep(0.14, 0.44, (raw * steps) % 1)) / steps;
-            // Central front stone stairway ramp on +Z
-            const stairMask = THREE.MathUtils.smoothstep(0.42, 0.24, Math.abs(lx)) * THREE.MathUtils.smoothstep(0.0, 0.35, lz);
-            const smoothRamp = raw * 1.32;
-            shapeH = Math.max(0, THREE.MathUtils.lerp(stepped * 1.38, smoothRamp, stairMask * 0.75) + crumble * 0.8);
+          if (box < 2.15) {
+            shapeH = THREE.MathUtils.smoothstep(2.15, 1.45, box) * 0.32 + crumble;
             det = 0.22;
-            blendWeight = THREE.MathUtils.smoothstep(2.2, 1.75, box);
+            blendWeight = THREE.MathUtils.smoothstep(2.15, 1.65, box);
           }
         } else if (moldId === 'turtle') {
-          const shellR = Math.hypot(lx / 1.08, lz / 1.28);
-          let h = 0;
-          if (shellR < 1.12) {
-            const dome = shellR < 1.0 ? Math.sqrt(Math.max(0, 1 - shellR * shellR)) * 0.64 : 0;
-            const rim = THREE.MathUtils.smoothstep(1.12, 0.85, shellR) * 0.08;
-            // Sculpted hexagonal carapace scutes
-            const hex = Math.sin(lx * 7.8) * Math.cos(lz * 7.8) * 0.045 * Math.max(0, 1 - shellR);
-            h = Math.max(h, dome + rim + hex);
-            det = 0.35;
-          }
-          const headR = Math.hypot(lx / 0.39, (lz - 1.42) / 0.46);
-          if (headR < 1.0) {
-            h = Math.max(h, Math.sqrt(1 - headR * headR) * 0.34);
-          }
-          const fFlipR = Math.hypot((Math.abs(lx) - 1.2) / 0.7, (lz - 0.5) / 0.34);
-          if (fFlipR < 1.0) {
-            h = Math.max(h, Math.sqrt(1 - fFlipR * fFlipR) * 0.18);
-          }
-          const bFlipR = Math.hypot((Math.abs(lx) - 0.94) / 0.48, (lz + 0.96) / 0.3);
-          if (bFlipR < 1.0) {
-            h = Math.max(h, Math.sqrt(1 - bFlipR * bFlipR) * 0.15);
-          }
-          if (h > 0.005) {
-            shapeH = h + crumble * 0.5;
-            blendWeight = Math.min(1, h * 5.0);
+          // Low flat damp-sand beach apron so MoldSystem's crisp sculpted hex-scute Sea Turtle sits 100% unburied!
+          const padR = Math.hypot(lx / 1.55, lz / 1.75);
+          if (padR < 1.0) {
+            shapeH = THREE.MathUtils.smoothstep(1.0, 0.45, padR) * 0.08 + crumble * 0.35;
+            det = 0.15;
+            blendWeight = THREE.MathUtils.smoothstep(1.0, 0.65, padR);
           }
         }
 
         if (blendWeight > 0.004) {
           const idx = iz * N + ix;
           const targetY = baseY + shapeH;
-          // Smoothly blend toward capped castle shape — prevents vertical stacking glitches while merging seamlessly!
           const merged = Math.max(this.height[idx] * (1 - blendWeight * 0.82) + targetY * (blendWeight * 0.82), targetY);
           const hardCap = this.baseHeight[idx] + 2.05;
           this.height[idx] = Math.min(hardCap, THREE.MathUtils.lerp(this.height[idx], merged, blendWeight));
-          // Damp sculpted sand (0.64) — matte packed castle sand, never glossy chocolate!
-          this.wetness[idx] = Math.max(this.wetness[idx], 0.64 * Math.min(1, blendWeight * 1.35));
+          // Keep turtle carapace top sunlit-golden (0.28) so it reads clearly even near wet moats!
+          const targetWet = moldId === 'turtle' ? 0.28 : 0.62;
+          this.wetness[idx] =
+            moldId === 'turtle'
+              ? THREE.MathUtils.lerp(this.wetness[idx], targetWet, blendWeight)
+              : Math.max(this.wetness[idx], targetWet * Math.min(1, blendWeight * 1.35));
           this.detail[idx] = THREE.MathUtils.lerp(this.detail[idx], det, blendWeight * 0.85);
         }
       }
     }
 
     this.markDirty(minX, maxX, minZ, maxZ);
+    // Smoothly relax steep slopes around every stamped mold so cliffs never tear or streak!
+    this.relaxSlopes(wx, wz, radius + 0.65, 5);
     return { baseY, topY: baseY + peakH };
   }
 
@@ -876,28 +841,26 @@ export class SandField {
       for (let ix = 0; ix < N; ix++) {
         const idx = iz * N + ix;
         const h = this.height[idx];
-        if (h < swashWaterY + 0.1) {
-          const prevW = this.wetness[idx];
-          const nextW = Math.min(1.0, prevW + dt * 3.6);
-          if (nextW - prevW > 0.004) {
-            this.wetness[idx] = nextW;
-            changed = true;
-            if (iz < minZ) minZ = iz;
-            if (iz > maxZ) maxZ = iz;
+        // Smooth continuous shoreline moisture ramp — completely eliminates diagonal pixel stair-stepping!
+        const targetWet = THREE.MathUtils.clamp(1.0 - (h - swashWaterY) / 0.48, 0, 1);
+        if (targetWet > this.wetness[idx] + 0.004) {
+          this.wetness[idx] = THREE.MathUtils.lerp(this.wetness[idx], targetWet, Math.min(1, dt * 3.8));
+          changed = true;
+          if (iz < minZ) minZ = iz;
+          if (iz > maxZ) maxZ = iz;
+        }
+        if (isBigWave && h < swashWaterY + 0.06 && ix > 1 && ix < N - 2 && iz < N - 2) {
+          if (h < swashWaterY - 0.04) {
+            this.poolWater[idx] = Math.max(this.poolWater[idx], swashWaterY - 0.06);
           }
-          if (isBigWave && ix > 1 && ix < N - 2 && iz < N - 2) {
-            if (h < swashWaterY - 0.04) {
-              this.poolWater[idx] = Math.max(this.poolWater[idx], swashWaterY - 0.06);
-            }
-            const avg =
-              (this.height[idx - 1] + this.height[idx + 1] + this.height[idx - N] + this.height[idx + N]) *
-              0.25;
-            const erodeRate = (1.0 - prevW * 0.65) * dt * 1.1;
-            this.height[idx] = THREE.MathUtils.lerp(h, avg, Math.min(0.22, erodeRate));
-            changed = true;
-            if (iz < minZ) minZ = iz;
-            if (iz > maxZ) maxZ = iz;
-          }
+          const avg =
+            (this.height[idx - 1] + this.height[idx + 1] + this.height[idx - N] + this.height[idx + N]) *
+            0.25;
+          const erodeRate = (1.0 - this.wetness[idx] * 0.65) * dt * 1.1;
+          this.height[idx] = THREE.MathUtils.lerp(h, avg, Math.min(0.22, erodeRate));
+          changed = true;
+          if (iz < minZ) minZ = iz;
+          if (iz > maxZ) maxZ = iz;
         }
       }
     }
@@ -917,8 +880,9 @@ export class SandField {
     if (this.slumpTimer > 0 && this.slumpMaxX >= this.slumpMinX) {
       this.slumpTimer -= dt;
       const N = this.gridSize;
-      const dryMaxDiff = this.cellSize * 0.66;
-      const wetMaxDiff = this.cellSize * 2.4;
+      // Enforce natural granular repose angles (~35° dry, ~48° damp) so trenches/moats stay organic!
+      const dryMaxDiff = this.cellSize * 0.7;
+      const wetMaxDiff = this.cellSize * 1.12;
 
       for (let iz = this.slumpMinZ; iz <= this.slumpMaxZ; iz++) {
         for (let ix = this.slumpMinX; ix <= this.slumpMaxX; ix++) {

@@ -59,4 +59,6 @@ export interface GameCallbacks {
   onTreasureFound: (foundCount: number, totalCount: number, kind: TreasureKind) => void;
   onUndoDepthChange: (depth: number) => void;
   onBlueprintProgress: (done: number, total: number, completed: boolean) => void;
+  onToolChange?: () => void;
+  onTimeOfDayChange?: (tod: TimeOfDay) => void;
 }

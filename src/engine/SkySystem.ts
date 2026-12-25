@@ -10,6 +10,8 @@ interface SkyPreset {
   skyBrightness: number;
   zenithColor: THREE.Color;
   horizonColor: THREE.Color;
+  waterShallow: THREE.Color;
+  waterDeep: THREE.Color;
   sunLightColor: THREE.Color;
   sunIntensity: number;
   hemiSkyColor: THREE.Color;
@@ -32,6 +34,8 @@ const PRESETS: Record<TimeOfDay, SkyPreset> = {
     skyBrightness: 1.02,
     zenithColor: new THREE.Color('#4a95d6'),
     horizonColor: new THREE.Color('#f6e2cb'),
+    waterShallow: new THREE.Color('#2d8b8c'),
+    waterDeep: new THREE.Color('#0c4866'),
     sunLightColor: new THREE.Color('#ffeed4'),
     sunIntensity: 2.35,
     hemiSkyColor: new THREE.Color('#a8d6f5'),
@@ -52,6 +56,8 @@ const PRESETS: Record<TimeOfDay, SkyPreset> = {
     skyBrightness: 1.05,
     zenithColor: new THREE.Color('#2d7ec8'),
     horizonColor: new THREE.Color('#d4e7f0'),
+    waterShallow: new THREE.Color('#218084'),
+    waterDeep: new THREE.Color('#094261'),
     sunLightColor: new THREE.Color('#fff9ed'),
     sunIntensity: 2.65,
     hemiSkyColor: new THREE.Color('#a6d4f2'),
@@ -65,44 +71,48 @@ const PRESETS: Record<TimeOfDay, SkyPreset> = {
     exposure: 1.0,
   },
   sunset: {
-    sunElevationDeg: 13,
+    sunElevationDeg: 14,
     sunAzimuthDeg: -140,
     sunsetMix: 1.0,
     skyTint: new THREE.Color('#ffdfb8'),
     skyBrightness: 1.08,
-    zenithColor: new THREE.Color('#424c78'),
-    horizonColor: new THREE.Color('#f4a261'),
-    sunLightColor: new THREE.Color('#ffaa5e'),
+    zenithColor: new THREE.Color('#d6563c'),
+    horizonColor: new THREE.Color('#ff9d38'),
+    waterShallow: new THREE.Color('#b85928'),
+    waterDeep: new THREE.Color('#472242'),
+    sunLightColor: new THREE.Color('#ffaa4a'),
     sunIntensity: 2.55,
-    hemiSkyColor: new THREE.Color('#f2a07b'),
-    hemiGroundColor: new THREE.Color('#7a5136'),
-    hemiIntensity: 0.68,
-    fogColor: new THREE.Color('#df996c'),
-    fogDensity: 0.0068,
-    starIntensity: 0.14,
-    biolumIntensity: 0.16,
+    hemiSkyColor: new THREE.Color('#f4a678'),
+    hemiGroundColor: new THREE.Color('#805336'),
+    hemiIntensity: 0.72,
+    fogColor: new THREE.Color('#e69c68'),
+    fogDensity: 0.0064,
+    starIntensity: 0.1,
+    biolumIntensity: 0.05,
     lanternIntensity: 1.25,
-    exposure: 1.04,
+    exposure: 1.05,
   },
   twilight: {
-    sunElevationDeg: 24,
-    sunAzimuthDeg: -115,
-    sunsetMix: 0.65,
-    skyTint: new THREE.Color('#1d3566'),
-    skyBrightness: 0.34,
-    zenithColor: new THREE.Color('#09142c'),
-    horizonColor: new THREE.Color('#1d355c'),
-    sunLightColor: new THREE.Color('#9bc2f7'),
-    sunIntensity: 1.1,
-    hemiSkyColor: new THREE.Color('#2b4c80'),
-    hemiGroundColor: new THREE.Color('#242f44'),
-    hemiIntensity: 0.62,
-    fogColor: new THREE.Color('#142442'),
-    fogDensity: 0.0085,
+    sunElevationDeg: 28,
+    sunAzimuthDeg: -38,
+    sunsetMix: 0.45,
+    skyTint: new THREE.Color('#2c4d8a'),
+    skyBrightness: 0.48,
+    zenithColor: new THREE.Color('#132447'),
+    horizonColor: new THREE.Color('#2c4b7d'),
+    waterShallow: new THREE.Color('#183f59'),
+    waterDeep: new THREE.Color('#081a33'),
+    sunLightColor: new THREE.Color('#b8d6ff'),
+    sunIntensity: 1.55,
+    hemiSkyColor: new THREE.Color('#5379bd'),
+    hemiGroundColor: new THREE.Color('#5c5150'),
+    hemiIntensity: 1.12,
+    fogColor: new THREE.Color('#1b3158'),
+    fogDensity: 0.0072,
     starIntensity: 1.0,
-    biolumIntensity: 1.0,
-    lanternIntensity: 2.5,
-    exposure: 1.14,
+    biolumIntensity: 0.85,
+    lanternIntensity: 2.8,
+    exposure: 1.15,
   },
 };
 
@@ -115,6 +125,7 @@ export class SkySystem {
   public readonly sunLight: THREE.DirectionalLight;
   public readonly hemiLight: THREE.HemisphereLight;
   public readonly fillLight: THREE.DirectionalLight;
+  public readonly castleGlowLight: THREE.PointLight;
   public readonly sunDirection = new THREE.Vector3();
 
   public currentTimeOfDay: TimeOfDay = 'noon';
@@ -153,6 +164,8 @@ export class SkySystem {
       uStarIntensity: { value: 0 },
       uZenithColor: { value: PRESETS.noon.zenithColor.clone() },
       uHorizonColor: { value: PRESETS.noon.horizonColor.clone() },
+      uWaterShallow: { value: PRESETS.noon.waterShallow.clone() },
+      uWaterDeep: { value: PRESETS.noon.waterDeep.clone() },
     };
 
     const skyGeo = new THREE.SphereGeometry(220, 48, 32);
@@ -188,7 +201,8 @@ export class SkySystem {
         void main() {
           vec3 dir = normalize(vWorldDir);
           float u = atan(dir.x, dir.z) / 6.2831853 + 0.5 + uTime * 0.0012;
-          float v = asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265 + 0.5;
+          // Slightly lower horizon band so sky fills cleanly behind the coastal headland
+          float v = asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265 + 0.55;
           vec2 uv = vec2(fract(u), clamp(v, 0.002, 0.998));
 
           vec3 dayCol = texture2D(uSkyDay, uv).rgb;
@@ -255,6 +269,11 @@ export class SkySystem {
     this.fillLight.position.set(0, 5, 18);
     this.scene.add(this.fillLight);
 
+    // Warm architectural twilight/sunset bounce light illuminating the hero sandcastle centerpiece!
+    this.castleGlowLight = new THREE.PointLight('#ffbe70', 0, 14, 1.5);
+    this.castleGlowLight.position.set(0, 2.7, 1.1);
+    this.scene.add(this.castleGlowLight);
+
     this.scene.fog = new THREE.FogExp2(PRESETS.noon.fogColor.getHex(), PRESETS.noon.fogDensity);
     this.applyPresetInstant('noon');
   }
@@ -301,6 +320,8 @@ export class SkySystem {
       skyBrightness: THREE.MathUtils.lerp(a.skyBrightness, b.skyBrightness, s),
       zenithColor: a.zenithColor.clone().lerp(b.zenithColor, s),
       horizonColor: a.horizonColor.clone().lerp(b.horizonColor, s),
+      waterShallow: a.waterShallow.clone().lerp(b.waterShallow, s),
+      waterDeep: a.waterDeep.clone().lerp(b.waterDeep, s),
       sunLightColor: a.sunLightColor.clone().lerp(b.sunLightColor, s),
       sunIntensity: THREE.MathUtils.lerp(a.sunIntensity, b.sunIntensity, s),
       hemiSkyColor: a.hemiSkyColor.clone().lerp(b.hemiSkyColor, s),
@@ -335,6 +356,8 @@ export class SkySystem {
     this.uniforms.uStarIntensity.value = THREE.MathUtils.lerp(a.starIntensity, b.starIntensity, s);
     (this.uniforms.uZenithColor.value as THREE.Color).copy(a.zenithColor).lerp(b.zenithColor, s);
     (this.uniforms.uHorizonColor.value as THREE.Color).copy(a.horizonColor).lerp(b.horizonColor, s);
+    (this.uniforms.uWaterShallow.value as THREE.Color).copy(a.waterShallow).lerp(b.waterShallow, s);
+    (this.uniforms.uWaterDeep.value as THREE.Color).copy(a.waterDeep).lerp(b.waterDeep, s);
 
     this.sunLight.position.copy(this.sunDirection).multiplyScalar(30);
     this.sunLight.color.copy(a.sunLightColor).lerp(b.sunLightColor, s);
@@ -345,7 +368,7 @@ export class SkySystem {
     this.hemiLight.intensity = THREE.MathUtils.lerp(a.hemiIntensity, b.hemiIntensity, s);
 
     this.fillLight.color.copy(this.uniforms.uHorizonColor.value as THREE.Color);
-    this.fillLight.intensity = THREE.MathUtils.lerp(0.38, 0.22, this.uniforms.uStarIntensity.value as number);
+    this.fillLight.intensity = THREE.MathUtils.lerp(0.38, 0.52, this.uniforms.uStarIntensity.value as number);
 
     if (this.scene.fog instanceof THREE.FogExp2) {
       this.scene.fog.color.copy(a.fogColor).lerp(b.fogColor, s);
@@ -354,6 +377,7 @@ export class SkySystem {
 
     this.biolumIntensity = THREE.MathUtils.lerp(a.biolumIntensity, b.biolumIntensity, s);
     this.lanternIntensity = THREE.MathUtils.lerp(a.lanternIntensity, b.lanternIntensity, s);
+    this.castleGlowLight.intensity = this.lanternIntensity * 1.45;
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(a.exposure, b.exposure, s);
   }
 
@@ -371,6 +395,8 @@ export class SkySystem {
   public getAtmosphere(): {
     zenith: THREE.Color;
     horizon: THREE.Color;
+    waterShallow: THREE.Color;
+    waterDeep: THREE.Color;
     fogColor: THREE.Color;
     fogDensity: number;
   } {
@@ -378,6 +404,8 @@ export class SkySystem {
     return {
       zenith: this.uniforms.uZenithColor.value as THREE.Color,
       horizon: this.uniforms.uHorizonColor.value as THREE.Color,
+      waterShallow: this.uniforms.uWaterShallow.value as THREE.Color,
+      waterDeep: this.uniforms.uWaterDeep.value as THREE.Color,
       fogColor: fog ? fog.color : (this.uniforms.uHorizonColor.value as THREE.Color),
       fogDensity: fog ? fog.density : 0.005,
     };

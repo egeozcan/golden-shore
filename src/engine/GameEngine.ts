@@ -129,7 +129,7 @@ export class GameEngine {
     this.particles = new ParticleSystem(this.scene, this.textures);
     this.molds = new MoldSystem(this.scene, this.textures, this.sandField, this.particles);
     this.world = new PropsAndWildlife(this.scene, this.textures, this.sandField, this.particles);
-    this.cursors = new ToolCursors(this.scene, this.textures);
+    this.cursors = new ToolCursors(this.scene, this.textures, this.sandField);
     this.blueprints = new BlueprintSystem(this.scene, this.sandField, this.particles);
 
     this.cursors.setTool(this.activeTool, this.activeMold, this.activeProp);
@@ -164,34 +164,42 @@ export class GameEngine {
     this.loop();
   }
 
-  /** Sculpts a breathtaking organic starter sandcastle, moat, bridge, boat & beach treasures! */
+  /** Sculpts a breathtaking organic starter sandcastle, gentle sloped moat, bridge, boat & beach treasures! */
   private buildWelcomeDiorama(): void {
-    // Gentle welcoming crescent water moat in front of the sandcastle plateau
-    for (let i = -9; i <= 9; i++) {
-      const a = (i / 9) * 1.1;
-      const mx = Math.sin(a) * 4.35;
-      const mz = -1.15 + Math.cos(a) * 3.95;
-      this.sandField.digSand(mx, mz, 0.96, 0.88, 0.55);
-      this.sandField.pourWater(mx, mz, 0.96, 0.72);
+    // Gentle wide crescent water moat in front of the castle plateau with natural sloped sand banks!
+    for (let i = -11; i <= 11; i++) {
+      const a = (i / 11) * 1.12;
+      const mx = Math.sin(a) * 4.45;
+      const mz = -1.05 + Math.cos(a) * 4.0;
+      this.sandField.digSand(mx, mz, 1.12, 0.86, 0.55);
+      this.sandField.pourWater(mx, mz, 1.15, 0.78);
     }
+    // Clear extra water depth smoothly beneath the bridge & sailboat channel
+    this.sandField.digSand(0.0, 2.95, 1.15, 0.65, 0.5);
+    this.sandField.pourWater(0.0, 2.95, 1.2, 0.8);
+    this.sandField.digSand(2.05, 2.55, 1.1, 0.65, 0.5);
+    this.sandField.pourWater(2.05, 2.55, 1.2, 0.8);
 
-    // Stamp realistic organic wet-sand royal keep & flanking round towers seamlessly into the sand!
+    // Stamp realistic sculpted sand royal keep & flanking towers cleanly once!
     this.molds.triggerMoldStamp(0.0, -1.65, 'keep', 0.08, true);
     this.molds.triggerMoldStamp(-3.05, -0.75, 'tower', 0.0, true);
     this.molds.triggerMoldStamp(3.05, -0.75, 'tower', 0.0, true);
 
-    // Starter props settling naturally on the sculpted sand & water
-    this.world.placeProp('flag_red', 0.0, -1.65, 0.2);
-    this.world.placeProp('flag_gold', -3.05, -0.75, 0.4);
-    this.world.placeProp('flag_blue', 3.05, -0.75, -0.3);
-    this.world.placeProp('bridge', 0.0, 2.75, Math.PI / 2);
-    this.world.placeProp('boat', 2.35, 2.2, -0.4);
-    this.world.placeProp('starfish', -5.0, 1.35, 0.6);
-    this.world.placeProp('conch', 4.9, 1.15, -0.8);
-    this.world.placeProp('scallop', -4.2, 2.55, 0.35);
-    this.world.placeProp('lantern', -4.4, -2.2, 0.2);
-    this.world.placeProp('lantern', 4.4, -2.2, -0.2);
-    this.world.update(0, 1.0, 0);
+    // Physically relax ALL moat banks & castle skirts so slopes look like real ~42° damp beach sand!
+    this.sandField.relaxSlopes(0, 0.6, 7.2, 10);
+
+    // Starter props seated cleanly on flat beach sand, castle roofs, and deep moat water (zero ambient noon sparkles!)
+    this.world.placeProp('flag_red', 0.0, -1.65, 0.2, true);
+    this.world.placeProp('flag_gold', -3.05, -0.75, 0.4, true);
+    this.world.placeProp('flag_blue', 3.05, -0.75, -0.3, true);
+    this.world.placeProp('bridge', 0.0, 2.95, Math.PI / 2, true);
+    this.world.placeProp('boat', 2.05, 2.55, -0.55, true);
+    this.world.placeProp('starfish', -5.9, 2.6, 0.55, true);
+    this.world.placeProp('conch', 6.0, 2.4, -0.8, true);
+    this.world.placeProp('scallop', -4.7, 3.6, 0.35, true);
+    this.world.placeProp('lantern', -5.85, -1.85, 0.2, true);
+    this.world.placeProp('lantern', 5.85, -1.85, -0.2, true);
+    this.world.update(0, 1.0, 0, (x, z) => this.molds.getCrownSurfaceAt(x, z));
   }
 
   public startGame(): void {
@@ -206,6 +214,7 @@ export class GameEngine {
     this.activeTool = tool;
     this.cursors.setTool(this.activeTool, this.activeMold, this.activeProp);
     this.sound.playUiPop(1.05);
+    this.callbacks.onToolChange?.();
   }
 
   public setMold(mold: MoldId): void {
@@ -213,6 +222,7 @@ export class GameEngine {
     this.activeTool = 'mold';
     this.cursors.setTool(this.activeTool, this.activeMold, this.activeProp);
     this.sound.playUiPop(1.2);
+    this.callbacks.onToolChange?.();
   }
 
   public setProp(prop: PropId): void {
@@ -220,16 +230,19 @@ export class GameEngine {
     this.activeTool = 'prop';
     this.cursors.setTool(this.activeTool, this.activeMold, this.activeProp);
     this.sound.playUiPop(1.15);
+    this.callbacks.onToolChange?.();
   }
 
   public cycleTimeOfDay(): TimeOfDay {
     const next = this.sky.cycleTimeOfDay();
     this.sound.playMarimbaNote(next === 'twilight' ? 659.25 : next === 'sunset' ? 587.33 : 783.99);
+    this.callbacks.onTimeOfDayChange?.(next);
     return next;
   }
 
   public setTimeOfDay(tod: TimeOfDay, instant = false): void {
     this.sky.setTimeOfDay(tod, instant);
+    this.callbacks.onTimeOfDayChange?.(tod);
   }
 
   public setCameraPreset(preset: CameraPreset): void {
@@ -300,6 +313,21 @@ export class GameEngine {
     return next;
   }
 
+  public isBucketStamping(): boolean {
+    return this.molds.isStamping();
+  }
+
+  /** Projects a world (wx, wz) point to screen pixel coordinates (helper for deterministic touch testing) */
+  public worldToScreen(wx: number, wz: number): { x: number; y: number } {
+    const wy = this.sandField.getHeightAt(wx, wz);
+    const v = new THREE.Vector3(wx, wy, wz).project(this.camera);
+    const rect = this.canvas.getBoundingClientRect();
+    return {
+      x: rect.left + (v.x * 0.5 + 0.5) * rect.width,
+      y: rect.top + (-v.y * 0.5 + 0.5) * rect.height,
+    };
+  }
+
   public capturePostcard(): string {
     this.cursors.hide();
     if (this.sky.biolumIntensity > 0.08 || this.sky.lanternIntensity > 0.5) {
@@ -339,7 +367,9 @@ export class GameEngine {
     this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.ndc, this.camera);
-    const hits = this.raycaster.intersectObject(this.sandField.mesh, false);
+    const targets: THREE.Object3D[] =
+      this.activeTool === 'prop' ? [this.molds.crownGroup, this.sandField.mesh] : [this.sandField.mesh];
+    const hits = this.raycaster.intersectObjects(targets, true);
     if (hits.length > 0) {
       out.copy(hits[0].point);
       return true;
@@ -373,7 +403,9 @@ export class GameEngine {
       return;
     }
 
-    if (this.raycastSand(e.clientX, e.clientY, this.lastHitPoint)) {
+    if (this.molds.isStamping()) {
+      this.cursors.hide();
+    } else if (this.raycastSand(e.clientX, e.clientY, this.lastHitPoint)) {
       this.hasLastHit = true;
       this.prevSculptPoint.copy(this.lastHitPoint);
 
@@ -389,7 +421,7 @@ export class GameEngine {
           this.moldRotateAngle = (this.moldRotateAngle + Math.PI / 4) % Math.PI;
           this.sound.playMoldStamp();
           this.checkBlueprint('mold', this.lastHitPoint.x, this.lastHitPoint.z);
-          this.cursors.setPosition(this.lastHitPoint.x, this.lastHitPoint.y, this.lastHitPoint.z, true, rot);
+          this.cursors.hide();
         }
       } else if (this.activeTool === 'prop') {
         const rot = this.activeProp === 'bridge' ? this.moldRotateAngle : Math.random() * Math.PI * 2;
@@ -445,7 +477,9 @@ export class GameEngine {
       return;
     }
 
-    if (this.raycastSand(e.clientX, e.clientY, this.lastHitPoint)) {
+    if (this.molds.isStamping()) {
+      this.cursors.hide();
+    } else if (this.raycastSand(e.clientX, e.clientY, this.lastHitPoint)) {
       this.hasLastHit = true;
       const dx = this.lastHitPoint.x - this.prevSculptPoint.x;
       const dz = this.lastHitPoint.z - this.prevSculptPoint.z;
@@ -588,6 +622,8 @@ export class GameEngine {
       this.sky.sunLight.color,
       atm.zenith,
       atm.horizon,
+      atm.waterShallow,
+      atm.waterDeep,
       atm.fogColor,
       atm.fogDensity,
       this.sky.biolumIntensity
@@ -596,7 +632,7 @@ export class GameEngine {
 
     this.sandField.update(elapsed, dt, this.sky.sunDirection, this.ocean.currentSwashZ, this.sky.biolumIntensity);
     this.molds.update(dt);
-    this.world.update(elapsed, dt, this.sky.lanternIntensity);
+    this.world.update(elapsed, dt, this.sky.lanternIntensity, (x, z) => this.molds.getCrownSurfaceAt(x, z));
     this.particles.update(elapsed, dt, this.sky.biolumIntensity);
     this.cursors.update(elapsed, dt);
     this.blueprints.update(elapsed);

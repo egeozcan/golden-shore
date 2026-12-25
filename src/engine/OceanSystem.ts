@@ -47,6 +47,8 @@ export class OceanSystem {
       uSunColor: { value: new THREE.Color('#fff5db') },
       uSkyZenith: { value: new THREE.Color('#2d7ec8') },
       uSkyHorizon: { value: new THREE.Color('#d4e7f0') },
+      uWaterShallow: { value: new THREE.Color('#227c80') },
+      uWaterDeep: { value: new THREE.Color('#093c58') },
       uFogColor: { value: new THREE.Color('#cfe1ea') },
       uFogDensity: { value: 0.0046 },
       uWaveSurge: { value: 0 },
@@ -95,6 +97,8 @@ export class OceanSystem {
         uniform vec3 uSunColor;
         uniform vec3 uSkyZenith;
         uniform vec3 uSkyHorizon;
+        uniform vec3 uWaterShallow;
+        uniform vec3 uWaterDeep;
         uniform vec3 uFogColor;
         uniform float uFogDensity;
         uniform float uWaveSurge;
@@ -178,20 +182,16 @@ export class OceanSystem {
           float ndv = max(dot(N, V), 0.0);
           float fresnel = 0.03 + 0.97 * pow(1.0 - ndv, 4.4);
 
-          // Realistic Mediterranean coastal water absorption (natural sea-glass jade -> deep marine blue)
-          vec3 shallowCol = vec3(0.18, 0.52, 0.54);
-          vec3 midCol = vec3(0.05, 0.35, 0.48);
-          vec3 deepCol = vec3(0.02, 0.15, 0.30);
-          vec3 waterBody = mix(shallowCol, midCol, smoothstep(0.04, 0.38, depth));
-          waterBody = mix(waterBody, deepCol, smoothstep(0.38, 0.95, depth));
+          // Time-of-day responsive Mediterranean water absorption (warm bronze-teal at sunset, turquoise at noon!)
+          vec3 waterBody = mix(uWaterShallow, uWaterDeep, smoothstep(0.05, 0.78, depth));
 
-          // Sunlit turquoise subsurface scattering through translucent wave crests
+          // Sunlit subsurface scatter through translucent wave crests
           float sss = pow(max(dot(V, -L + N * 0.4), 0.0), 3.2) * (0.22 + 0.78 * vWaveCrest);
-          waterBody += vec3(0.10, 0.52, 0.50) * sss * smoothstep(0.02, 0.28, L.y) * 0.6;
+          waterBody += (uWaterShallow * 0.8 + uSunColor * 0.25) * sss * smoothstep(0.02, 0.28, L.y) * 0.45;
 
           vec3 R = reflect(-V, N);
-          vec3 skyRefl = mix(uSkyHorizon, uSkyZenith, pow(clamp(R.y, 0.0, 1.0), 0.55));
-          vec3 color = mix(waterBody, skyRefl, clamp(fresnel * 0.9, 0.06, 0.92));
+          vec3 skyRefl = mix(uSkyHorizon, uSkyZenith, pow(clamp(R.y, 0.0, 1.0), 0.72));
+          vec3 color = mix(waterBody, skyRefl, clamp(fresnel * 0.9, 0.14, 0.92));
 
           // Realistic sunlit ocean sparkle path
           vec3 H = normalize(L + V);
@@ -208,14 +208,14 @@ export class OceanSystem {
           float crestFoam = smoothstep(0.72, 0.96, vWaveCrest * 0.6 + foamFbm * 0.55) * 0.38;
           float foam = clamp(foamRim * 0.85 + foamLace + crestFoam, 0.0, 0.92);
 
-          vec3 foamCol = mix(vec3(0.94, 0.96, 0.97), uSkyHorizon + vec3(0.2), 0.22);
-          color = mix(color, foamCol, foam);
+          vec3 foamCol = mix(vec3(0.92, 0.94, 0.96), uSkyHorizon, 0.58);
+          color = mix(color, foamCol, foam * 0.72);
 
-          // Magical twilight bioluminescence along breaking foam & swash!
+          // Magical twilight bioluminescence along breaking foam & swash (soft, never blown-out white!)
           if (uBiolum > 0.01) {
-            float bioMask = clamp(foamRim * 1.2 + foamLace * 0.9 + vWaveCrest * 0.45, 0.0, 1.0);
+            float bioMask = clamp(foamRim * 0.95 + foamLace * 0.75 + vWaveCrest * 0.35, 0.0, 1.0);
             float pulse = 0.72 + 0.28 * sin(uTime * 3.0 + vWorldPos.x * 0.85);
-            color += vec3(0.05, 0.85, 1.0) * bioMask * pulse * uBiolum * 1.15;
+            color += vec3(0.05, 0.76, 0.95) * bioMask * pulse * uBiolum * 0.62;
           }
 
           // Crystal-clear smooth glass edge over shallow sand!
@@ -266,6 +266,8 @@ export class OceanSystem {
         uniform vec3 uSunColor;
         uniform vec3 uSkyZenith;
         uniform vec3 uSkyHorizon;
+        uniform vec3 uWaterShallow;
+        uniform vec3 uWaterDeep;
         uniform float uBiolum;
         uniform sampler2D uSandStateTex;
         varying vec3 vWorldPos;
@@ -297,25 +299,32 @@ export class OceanSystem {
           vec3 V = normalize(cameraPosition - vWorldPos);
           vec3 L = normalize(uSunDir);
 
-          float fresnel = 0.05 + 0.95 * pow(1.0 - max(dot(N, V), 0.0), 3.8);
+          float fresnel = 0.24 + 0.76 * pow(1.0 - max(dot(N, V), 0.0), 2.4);
           vec3 R = reflect(-V, N);
-          vec3 skyRefl = mix(uSkyHorizon, uSkyZenith, clamp(R.y, 0.0, 1.0));
+          // Rich saturated sky reflection on calm inland moat water (molten peach-gold at sunset, never milky white!)
+          vec3 skyRefl = mix(uSkyHorizon, uSkyZenith, pow(clamp(R.y, 0.0, 1.0), 1.1));
 
-          vec3 poolCol = mix(vec3(0.28, 0.58, 0.58), vec3(0.08, 0.40, 0.50), smoothstep(0.04, 0.45, vDepth));
-          vec3 color = mix(poolCol, skyRefl, clamp(fresnel * 0.78, 0.12, 0.82));
+          vec3 poolCol = mix(uWaterShallow, uWaterDeep, smoothstep(0.03, 0.44, vDepth));
+          float rippleSheen = smoothstep(0.32, 0.86, n1 * 0.6 + n2 * 0.4);
+          vec3 color = mix(poolCol, skyRefl, clamp(fresnel * 0.68, 0.28, 0.74));
+          color += mix(uSkyHorizon, uSunColor, 0.5) * rippleSheen * 0.14 * smoothstep(0.02, 0.25, L.y);
 
+          // Clamped golden sun shimmer (never blows out into milky white glare!)
           vec3 H = normalize(L + V);
-          float spec = pow(max(dot(N, H), 0.0), 260.0) * 2.6;
-          color += uSunColor * spec * smoothstep(0.0, 0.15, L.y);
+          float spec = min(0.65, pow(max(dot(N, H), 0.0), 110.0) * 1.1);
+          color += uSunColor * spec * smoothstep(0.0, 0.14, L.y);
 
-          float rim = smoothstep(0.055, 0.006, vDepth);
-          color = mix(color, vec3(0.95, 0.98, 1.0), rim * 0.24);
+          // Subtle warm-harmonized shoreline meniscus
+          float rimNoise = vnoise(vWorldPos.xz * 4.5 + vec2(uTime * 0.22, -uTime * 0.18));
+          float rim = smoothstep(0.10, 0.015, vDepth) * smoothstep(0.005, 0.032, vDepth) * rimNoise;
+          color = mix(color, mix(uSkyHorizon, vec3(0.96, 0.94, 0.90), 0.22), rim * 0.2);
 
           if (uBiolum > 0.02) {
-            color += vec3(0.08, 0.85, 1.0) * rim * uBiolum * 0.82;
+            float bioRip = vnoise(vWorldPos.xz * 7.5 + vec2(-uTime * 0.4, uTime * 0.35));
+            color += vec3(0.08, 0.72, 0.92) * smoothstep(0.24, 0.02, vDepth) * bioRip * bioRip * uBiolum * 0.55;
           }
 
-          float alpha = clamp(smoothstep(0.004, 0.10, vDepth) * 0.72 + fresnel * 0.22, 0.0, 0.84);
+          float alpha = clamp(smoothstep(0.004, 0.14, vDepth) * 0.84 + fresnel * 0.12, 0.0, 0.92);
           gl_FragColor = vec4(color, alpha);
         }
       `,
@@ -341,6 +350,8 @@ export class OceanSystem {
     sunColor: THREE.Color,
     skyZenith: THREE.Color,
     skyHorizon: THREE.Color,
+    waterShallow: THREE.Color,
+    waterDeep: THREE.Color,
     fogColor: THREE.Color,
     fogDensity: number,
     biolum: number
@@ -365,6 +376,8 @@ export class OceanSystem {
       (u.uSunColor.value as THREE.Color).copy(sunColor);
       (u.uSkyZenith.value as THREE.Color).copy(skyZenith);
       (u.uSkyHorizon.value as THREE.Color).copy(skyHorizon);
+      (u.uWaterShallow.value as THREE.Color).copy(waterShallow);
+      (u.uWaterDeep.value as THREE.Color).copy(waterDeep);
       (u.uFogColor.value as THREE.Color).copy(fogColor);
       u.uFogDensity.value = fogDensity;
       u.uWaveSurge.value = surge;

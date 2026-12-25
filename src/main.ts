@@ -13,6 +13,8 @@ async function boot(): Promise<void> {
     onTreasureFound: (found, total, kind) => ui?.onTreasureFound(found, total, kind),
     onUndoDepthChange: (depth) => ui?.setUndoDepth(depth),
     onBlueprintProgress: (done, total, completed) => ui?.onBlueprintProgress(done, total, completed),
+    onToolChange: () => ui?.syncSelection(),
+    onTimeOfDayChange: (tod) => ui?.syncTimeOfDay(tod),
   });
 
   await engine.init();

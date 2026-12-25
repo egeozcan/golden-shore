@@ -146,9 +146,9 @@ export class ParticleSystem {
     }
     this.fireflyGeo.setAttribute('position', new THREE.BufferAttribute(fPos, 3));
     this.fireflyMat = new THREE.PointsMaterial({
-      map: textures.sparkle,
-      color: new THREE.Color('#ffe88a'),
-      size: 0.42,
+      map: textures.softCircle,
+      color: new THREE.Color('#ffd87a'),
+      size: 0.19,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -385,8 +385,8 @@ export class ParticleSystem {
     this.softPoints.visible = true;
     this.sparkPoints.visible = true;
 
-    // Update magical twilight fireflies
-    this.fireflyMat.opacity = Math.max(0, twilightFactor * 0.92);
+    // Update soft warm twilight firefly bokeh orbs
+    this.fireflyMat.opacity = Math.max(0, twilightFactor * 0.72);
     if (twilightFactor > 0.02) {
       const posArr = this.fireflyGeo.attributes.position.array as Float32Array;
       for (let i = 0; i < this.fireflyCount; i++) {

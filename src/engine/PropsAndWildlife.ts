@@ -116,18 +116,19 @@ export class PropsAndWildlife {
           vec3 rCol = texture2D(map, vRockWP.zy * sc).rgb * rb.x
                     + texture2D(map, vRockWP.xz * sc).rgb * rb.y
                     + texture2D(map, vRockWP.xy * sc).rgb * rb.z;
-          // Stratified coastal limestone bands
-          float band = sin(vRockWP.y * 5.4 + sin(vRockWP.x * 0.9) * 1.3) * 0.07;
-          rCol *= vec3(0.84, 0.78, 0.69) + band;
+          // Stratified warm Mediterranean limestone/sandstone bands (never chalky grey stucco!)
+          float band = sin(vRockWP.y * 4.8 + sin(vRockWP.x * 0.7 + vRockWP.z * 0.6) * 1.4) * 0.08;
+          float crevice = smoothstep(0.15, 0.85, abs(sin(vRockWP.y * 2.9 + vRockWP.x * 0.5)));
+          rCol *= (vec3(0.76, 0.69, 0.58) + band) * mix(0.84, 1.04, crevice);
 
           // Warm golden beach sand dusted onto upward-facing rock ledges!
-          vec3 sandDust = texture2D(uSandDry, vRockWP.xz * 0.8).rgb * vec3(0.95, 0.84, 0.67);
-          float dustMask = smoothstep(0.62, 0.90, rn.y) * smoothstep(0.35, 1.5, vRockWP.y);
-          rCol = mix(rCol, sandDust, dustMask * 0.68);
+          vec3 sandDust = texture2D(uSandDry, vRockWP.xz * 0.82).rgb * vec3(0.96, 0.85, 0.67);
+          float dustMask = smoothstep(0.58, 0.88, rn.y) * smoothstep(0.3, 1.4, vRockWP.y);
+          rCol = mix(rCol, sandDust, dustMask * 0.65);
 
           // Dark wet coastal tideline near water level!
           float tideWet = smoothstep(0.55, -0.05, vRockWP.y);
-          rCol *= mix(1.0, 0.52, tideWet);
+          rCol *= mix(1.0, 0.56, tideWet);
 
           diffuseColor.rgb = rCol;
           `
@@ -181,6 +182,7 @@ export class PropsAndWildlife {
     this.buildShorelinePebbles();
     this.grassMesh = this.buildCoastalDuneGrass();
     this.buildCoveLanternsAndDriftwood();
+    this.buildBeachUmbrella();
     this.spawnHermitCrabs();
 
     const gull = this.buildSeagull();
@@ -205,10 +207,12 @@ export class PropsAndWildlife {
       { x: 12.8, z: 2.2, sx: 3.3, sy: 1.6, sz: 3.2, ry: 1.4 },
       { x: 12.5, z: 6.9, sx: 3.2, sy: 1.1, sz: 2.9, ry: 2.8 },
       { x: 15.4, z: 11.4, sx: 4.9, sy: 1.65, sz: 4.6, ry: 0.3 },
-      { x: -7.5, z: -12.5, sx: 4.0, sy: 2.0, sz: 3.0, ry: 0.4 },
-      { x: -1.8, z: -13.2, sx: 4.7, sy: 2.2, sz: 3.2, ry: 1.1 },
-      { x: 4.6, z: -12.9, sx: 4.2, sy: 2.15, sz: 3.3, ry: 2.2 },
-      { x: 9.2, z: -11.7, sx: 3.7, sy: 2.4, sz: 3.0, ry: 0.7 },
+      // Rear sandy cove ridge boulders (closing the horizon gaps cleanly!)
+      { x: -10.5, z: -12.0, sx: 4.5, sy: 2.8, sz: 3.4, ry: 0.9 },
+      { x: -6.2, z: -12.6, sx: 4.6, sy: 2.5, sz: 3.3, ry: 0.4 },
+      { x: -1.4, z: -13.0, sx: 5.2, sy: 2.7, sz: 3.4, ry: 1.1 },
+      { x: 3.8, z: -12.8, sx: 4.8, sy: 2.6, sz: 3.4, ry: 2.2 },
+      { x: 8.6, z: -11.9, sx: 4.6, sy: 2.8, sz: 3.3, ry: 0.7 },
       { x: -9.6, z: 5.3, sx: 1.2, sy: 0.52, sz: 1.0, ry: 1.6 },
       { x: 9.8, z: 4.9, sx: 1.3, sy: 0.58, sz: 1.08, ry: 0.4 },
       { x: -8.9, z: -8.6, sx: 1.45, sy: 0.72, sz: 1.2, ry: 2.3 },
@@ -219,14 +223,24 @@ export class PropsAndWildlife {
       const geo = new THREE.IcosahedronGeometry(1.0, 4);
       const pos = geo.attributes.position as THREE.BufferAttribute;
       const v = new THREE.Vector3();
+      // Deterministic angular cleavage planes for fractured stratified coastal cliff boulders!
+      const planes = [
+        new THREE.Vector3(Math.cos(idx * 1.3), 0.45, Math.sin(idx * 1.3)).normalize(),
+        new THREE.Vector3(-Math.sin(idx * 2.1), 0.72, Math.cos(idx * 2.1)).normalize(),
+        new THREE.Vector3(Math.cos(idx * 0.7 + 2.0), 0.25, Math.sin(idx * 0.7 + 2.0)).normalize(),
+      ];
       for (let i = 0; i < pos.count; i++) {
         v.fromBufferAttribute(pos, i);
-        // Stratified coastal limestone terraces + natural angular rock facets
-        const n1 = Math.sin(v.x * 2.8 + idx * 1.7) * Math.cos(v.y * 2.5 - idx) * Math.sin(v.z * 3.1 + idx * 0.8);
-        const n2 = Math.sin(v.x * 6.8 - v.z * 6.1 + idx) * 0.06;
-        const shelf = Math.sin(v.y * 7.5 + n1 * 1.6) * 0.065;
-        v.multiplyScalar(1.0 + n1 * 0.2 + n2 + shelf);
-        if (v.y < -0.2) v.y *= 0.6;
+        // Planar rock chiseling + stratified horizontal ledges
+        let chisel = 1.0;
+        for (const pl of planes) {
+          const d = v.dot(pl);
+          if (d > 0.62) chisel -= (d - 0.62) * 0.48;
+        }
+        const n1 = Math.sin(v.x * 2.6 + idx * 1.7) * Math.cos(v.y * 2.4 - idx) * Math.sin(v.z * 2.9 + idx * 0.8);
+        const shelf = Math.sin(v.y * 6.8 + n1 * 1.4) * 0.055;
+        v.multiplyScalar(chisel + n1 * 0.14 + shelf);
+        if (v.y < -0.2) v.y *= 0.58;
         pos.setXYZ(i, v.x, v.y, v.z);
       }
       geo.computeVertexNormals();
@@ -245,50 +259,54 @@ export class PropsAndWildlife {
     });
   }
 
-  /** Scattered smooth water-worn coastal pebbles along the wet tideline & rock bases */
+  /** Natural matte-damp water-worn coastal pebbles sunk ~35% into the sand & strictly inland of surf foam */
   private buildShorelinePebbles(): void {
-    const pebbleGeo = new THREE.IcosahedronGeometry(0.11, 2);
-    pebbleGeo.scale(1.35, 0.52, 1.0);
-    const pebbleMat = new THREE.MeshPhysicalMaterial({
+    const pebbleGeo = new THREE.IcosahedronGeometry(0.105, 2);
+    pebbleGeo.scale(1.3, 0.48, 0.96);
+    const pebbleMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
-      roughness: 0.28,
+      map: this.textures.rockGranite.albedo,
+      roughness: 0.62,
       metalness: 0.02,
-      clearcoat: 0.45,
-      clearcoatRoughness: 0.22,
     });
-    const count = 95;
+    const count = 82;
     const mesh = new THREE.InstancedMesh(pebbleGeo, pebbleMat, count);
     const dummy = new THREE.Object3D();
     const palette = [
-      new THREE.Color('#7a7772'),
-      new THREE.Color('#b5a38d'),
-      new THREE.Color('#525861'),
-      new THREE.Color('#d6cab7'),
-      new THREE.Color('#9e7c62'),
-      new THREE.Color('#697173'),
+      new THREE.Color('#aba092'),
+      new THREE.Color('#c8b69f'),
+      new THREE.Color('#91918d'),
+      new THREE.Color('#dfd3c1'),
+      new THREE.Color('#b89a80'),
+      new THREE.Color('#9e9d95'),
     ];
 
-    for (let i = 0; i < count; i++) {
-      // Cluster near rocks and gentle shoreline edges
+    let placed = 0;
+    for (let attempt = 0; attempt < 260 && placed < count; attempt++) {
       let wx: number;
       let wz: number;
-      if (i < 55) {
-        wx = (Math.random() - 0.5) * 19.5;
-        wz = 4.2 + Math.random() * 2.4 - 0.015 * wx * wx;
+      if (placed < 44) {
+        wx = (Math.random() - 0.5) * 18.5;
+        wz = 3.6 + Math.random() * 1.65 - 0.015 * wx * wx;
       } else {
-        const side = i % 2 === 0 ? -1 : 1;
-        wx = side * (7.5 + Math.random() * 3.2);
-        wz = -8.5 + Math.random() * 13.0;
+        const side = placed % 2 === 0 ? -1 : 1;
+        wx = side * (7.6 + Math.random() * 2.9);
+        wz = -8.2 + Math.random() * 11.5;
       }
-      const wy = this.sandField.getHeightAt(wx, wz) + 0.012;
-      const s = 0.55 + Math.random() * 1.15;
-      dummy.position.set(wx, wy, wz);
-      dummy.rotation.set((Math.random() - 0.5) * 0.25, Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.25);
-      dummy.scale.set(s * (0.85 + Math.random() * 0.4), s, s * (0.8 + Math.random() * 0.4));
+      const wy = this.sandField.getHeightAt(wx, wz);
+      // Keep strictly inland above active surf foam!
+      if (wy < 0.22) continue;
+      const s = 0.52 + Math.random() * 0.95;
+      // Sink ~35% into sand so pebbles look naturally nestled, never floating jellybeans!
+      dummy.position.set(wx, wy - 0.012, wz);
+      dummy.rotation.set((Math.random() - 0.5) * 0.2, Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.2);
+      dummy.scale.set(s * (0.85 + Math.random() * 0.35), s, s * (0.8 + Math.random() * 0.35));
       dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
-      mesh.setColorAt(i, palette[i % palette.length]);
+      mesh.setMatrixAt(placed, dummy.matrix);
+      mesh.setColorAt(placed, palette[placed % palette.length]);
+      placed++;
     }
+    mesh.count = placed;
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.castShadow = true;
@@ -296,16 +314,18 @@ export class PropsAndWildlife {
     this.scene.add(mesh);
   }
 
-  /** Lush wind-swaying coastal sea-oats & marram grass tufts */
+  /** Gracefully arched wind-swaying coastal marram grass tufts */
   private buildCoastalDuneGrass(): THREE.InstancedMesh {
-    const bladeGeo = new THREE.PlaneGeometry(0.065, 0.92, 1, 6);
-    bladeGeo.translate(0, 0.46, 0);
+    const bladeGeo = new THREE.PlaneGeometry(0.052, 0.98, 1, 8);
+    bladeGeo.translate(0, 0.49, 0);
     const pos = bladeGeo.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < pos.count; i++) {
       const y = pos.getY(i);
-      const t = y / 0.92;
+      const t = Math.max(0, Math.min(1, y / 0.98));
+      // Graceful parabolic coastal droop so blades arch naturally with ZERO NaN vertices!
       pos.setX(i, pos.getX(i) * (1.0 - t * 0.92));
-      pos.setZ(i, t * t * 0.34);
+      pos.setY(i, Math.sin(t * Math.PI * 0.58) * 0.82);
+      pos.setZ(i, Math.pow(t, 1.8) * 0.62);
     }
     bladeGeo.computeVertexNormals();
 
@@ -439,20 +459,104 @@ export class PropsAndWildlife {
     }
   }
 
+  /** Sun-washed coastal striped canvas beach umbrella with scalloped cloth gores & visible wooden ribs */
+  private buildBeachUmbrella(): void {
+    const g = new THREE.Group();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.052, 2.75, 12), this.driftwoodMat);
+    pole.position.y = 1.35;
+    pole.castShadow = true;
+    g.add(pole);
+
+    const brassMat = new THREE.MeshStandardMaterial({ color: '#d4ab55', roughness: 0.3, metalness: 0.85 });
+    const joint = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.062, 0.14, 12), brassMat);
+    joint.position.y = 1.52;
+    g.add(joint);
+
+    // Woven striped cotton canvas with subtle linen weave texture
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 128;
+    const ctx = c.getContext('2d')!;
+    const stripes = 12;
+    for (let i = 0; i < stripes; i++) {
+      ctx.fillStyle = i % 2 === 0 ? '#f4ebdb' : '#c45843';
+      ctx.fillRect((i * 512) / stripes, 0, 512 / stripes + 1, 128);
+      // Subtle seam crease at each gore rib
+      ctx.fillStyle = 'rgba(40, 20, 10, 0.12)';
+      ctx.fillRect((i * 512) / stripes, 0, 2, 128);
+    }
+    const stripeTex = new THREE.CanvasTexture(c);
+    stripeTex.colorSpace = THREE.SRGBColorSpace;
+
+    // 48-segment scalloped canopy with natural fabric sag between the 12 ribs!
+    const canopyGeo = new THREE.ConeGeometry(2.05, 0.72, 48, 8, true);
+    const p = canopyGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i);
+      const z = p.getZ(i);
+      const r = Math.min(1, Math.hypot(x, z) / 2.05);
+      const ang = Math.atan2(z, x);
+      const goreWave = Math.abs(Math.sin(ang * 6.0)); // 0 at rib, 1 at center of fabric panel
+      const domeY = (1 - r * r) * 0.62 - 0.24;
+      // Gentle fabric sag between ribs + soft scalloped outer skirt
+      const fabricSag = -goreWave * 0.055 * r * r;
+      const skirtDrop = r > 0.88 ? -(r - 0.88) * 1.4 * (0.4 + 0.6 * goreWave) : 0;
+      p.setY(i, domeY + fabricSag + skirtDrop);
+    }
+    canopyGeo.computeVertexNormals();
+
+    const canopyMat = new THREE.MeshStandardMaterial({
+      map: stripeTex,
+      roughness: 0.88,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    const canopy = new THREE.Mesh(canopyGeo, canopyMat);
+    canopy.position.y = 2.48;
+    canopy.castShadow = true;
+    canopy.receiveShadow = true;
+    g.add(canopy);
+
+    // 12 slender wooden umbrella ribs visible under the canopy!
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const ribCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, 2.82, 0),
+        new THREE.Vector3(Math.cos(a) * 1.05, 2.66, Math.sin(a) * 1.05),
+        new THREE.Vector3(Math.cos(a) * 1.98, 2.22, Math.sin(a) * 1.98),
+      ]);
+      const rib = new THREE.Mesh(new THREE.TubeGeometry(ribCurve, 8, 0.015, 6, false), this.driftwoodMat);
+      g.add(rib);
+    }
+
+    const finial = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 10), this.driftwoodMat);
+    finial.position.y = 2.91;
+    g.add(finial);
+
+    const ux = -7.6;
+    const uz = -6.2;
+    g.position.set(ux, this.sandField.getHeightAt(ux, uz) - 0.12, uz);
+    g.rotation.set(0.14, 0.4, -0.18);
+    this.scene.add(g);
+  }
+
   private createLanternMesh(tallPost: boolean): {
     group: THREE.Group;
     light: THREE.PointLight;
     flameMat: THREE.MeshStandardMaterial;
   } {
     const group = new THREE.Group();
-    const h = tallPost ? 1.52 : 0.42;
+    const h = tallPost ? 1.56 : 0.78;
+
+    const post = new THREE.Mesh(
+      new THREE.CylinderGeometry(tallPost ? 0.048 : 0.036, tallPost ? 0.068 : 0.048, h, 10),
+      this.driftwoodMat
+    );
+    post.position.y = h * 0.5;
+    post.castShadow = true;
+    group.add(post);
 
     if (tallPost) {
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.068, h, 10), this.driftwoodMat);
-      post.position.y = h * 0.5;
-      post.castShadow = true;
-      group.add(post);
-
       const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.036, 0.42, 8), this.driftwoodMat);
       arm.rotation.z = Math.PI / 2;
       arm.position.set(0.18, h - 0.08, 0);
@@ -460,7 +564,7 @@ export class PropsAndWildlife {
     }
 
     const lanternHead = new THREE.Group();
-    lanternHead.position.set(tallPost ? 0.34 : 0, tallPost ? h - 0.32 : 0.24, 0);
+    lanternHead.position.set(tallPost ? 0.34 : 0, tallPost ? h - 0.32 : h + 0.16, 0);
 
     const frameMat = new THREE.MeshStandardMaterial({
       color: '#46372a',
@@ -521,10 +625,10 @@ export class PropsAndWildlife {
     for (const sp of startPositions) {
       const group = new THREE.Group();
 
-      // Real parametric spiral shell home!
-      const shell = this.createSpiralConchMesh(0.46);
-      shell.position.set(0, 0.17, -0.1);
-      shell.rotation.set(0.28, Math.PI * 0.9, 0.22);
+      // Real parametric spiral shell squarely seated directly over the hermit crab's abdomen!
+      const shell = this.createSpiralConchMesh(0.42);
+      shell.position.set(0, 0.14, -0.05);
+      shell.rotation.set(-0.22, Math.PI, 0.0);
       group.add(shell);
 
       const body = new THREE.Mesh(new THREE.SphereGeometry(0.125, 14, 12), crabShellMat);
@@ -638,18 +742,20 @@ export class PropsAndWildlife {
     this.treasures.length = 0;
     this.foundTreasures = 0;
 
+    // Place all 6 buried treasures on clean open beach sand well outside the starter castle & moat!
     const specs: { kind: TreasureKind; x: number; z: number }[] = [
-      { kind: 'pearl', x: -4.2, z: 1.8 },
-      { kind: 'doubloon', x: 4.5, z: 0.9 },
-      { kind: 'ammonite', x: -2.4, z: -3.4 },
-      { kind: 'sapphire', x: 2.8, z: -3.2 },
-      { kind: 'chest', x: 0.0, z: 2.8 },
-      { kind: 'doubloon', x: -6.1, z: -1.6 },
+      { kind: 'pearl', x: -6.5, z: 2.2 },
+      { kind: 'doubloon', x: 6.4, z: 1.9 },
+      { kind: 'ammonite', x: -5.2, z: -4.6 },
+      { kind: 'sapphire', x: 5.5, z: -4.2 },
+      { kind: 'chest', x: 2.8, z: 4.1 },
+      { kind: 'doubloon', x: -3.4, z: 4.1 },
     ];
 
     for (const s of specs) {
       const surfaceY = this.sandField.getHeightAt(s.x, s.z);
-      const buriedY = surfaceY - 0.24;
+      // Bury deep enough that tall gems & chests stay 100% hidden until a kid digs!
+      const buriedY = surfaceY - 0.56;
       const mesh = this.createTreasureMesh(s.kind);
       mesh.position.set(s.x, buriedY, s.z);
       this.scene.add(mesh);
@@ -745,7 +851,7 @@ export class PropsAndWildlife {
     for (const t of this.treasures) {
       if (t.found) continue;
       const surfaceY = this.sandField.getHeightAt(t.x, t.z);
-      if (surfaceY <= t.buriedY + 0.09) {
+      if (surfaceY <= t.buriedY + 0.36) {
         t.found = true;
         t.popProgress = 0.001;
         this.foundTreasures++;
@@ -775,7 +881,7 @@ export class PropsAndWildlife {
     this.placedProps.length = 0;
   }
 
-  public placeProp(kind: PropId, wx: number, wz: number, rotationY: number): PropInstance {
+  public placeProp(kind: PropId, wx: number, wz: number, rotationY: number, silent = false): PropInstance {
     const sandY = this.sandField.getHeightAt(wx, wz);
     const waterY = this.sandField.getWaterSurfaceAt(wx, wz);
     const floats = kind === 'boat';
@@ -809,7 +915,7 @@ export class PropsAndWildlife {
 
     mesh.position.set(wx, y, wz);
     mesh.rotation.y = rotationY;
-    mesh.scale.setScalar(0.01);
+    mesh.scale.setScalar(silent ? 1.0 : 0.01);
     this.scene.add(mesh);
 
     const inst: PropInstance = {
@@ -819,14 +925,16 @@ export class PropsAndWildlife {
       z: wz,
       baseY: y,
       rotationY,
-      scale: 0.01,
+      scale: silent ? 1.0 : 0.01,
       floats,
       mesh,
       light,
       phase: Math.random() * Math.PI * 2,
     };
     this.placedProps.push(inst);
-    this.particles.emitSparkleBurst(wx, y + 0.35, wz, 8);
+    if (!silent) {
+      this.particles.emitSparkleBurst(wx, y + 0.35, wz, 8);
+    }
     return inst;
   }
 
@@ -844,13 +952,15 @@ export class PropsAndWildlife {
     finial.position.y = 1.22;
     g.add(finial);
 
-    const clothGeo = new THREE.PlaneGeometry(0.72, 0.34, 14, 4);
-    clothGeo.translate(0.36, 0, 0);
+    const clothGeo = new THREE.PlaneGeometry(0.74, 0.35, 16, 4);
+    clothGeo.translate(0.37, 0, 0);
     const pos = clothGeo.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
-      const u = x / 0.72;
-      pos.setY(i, pos.getY(i) * (1.0 - u * 0.85));
+      const u = x / 0.74;
+      // Natural curved waving pennant drape even in a still frame!
+      pos.setY(i, pos.getY(i) * (1.0 - u * 0.85) - Math.sin(u * Math.PI * 0.7) * 0.045);
+      pos.setZ(i, Math.sin(u * Math.PI * 1.65) * 0.065 * u);
     }
     clothGeo.computeVertexNormals();
 
@@ -1052,8 +1162,8 @@ export class PropsAndWildlife {
     const plankCount = 9;
     for (let i = 0; i < plankCount; i++) {
       const u = i / (plankCount - 1) - 0.5;
-      const x = u * 2.25;
-      const archY = Math.cos(u * Math.PI) * 0.36 + 0.16;
+      const x = u * 2.35;
+      const archY = Math.cos(u * Math.PI) * 0.44 + 0.24;
       const plank = new THREE.Mesh(new THREE.BoxGeometry(0.23, 0.072, 0.92), this.driftwoodMat);
       plank.position.set(x, archY, 0);
       plank.rotation.z = -Math.sin(u * Math.PI) * 0.32;
@@ -1063,20 +1173,20 @@ export class PropsAndWildlife {
     }
     for (const sz of [-0.42, 0.42]) {
       const posts = [
-        { x: -1.02, y: 0.18 },
-        { x: 0, y: 0.5 },
-        { x: 1.02, y: 0.18 },
+        { x: -1.06, y: 0.24 },
+        { x: 0, y: 0.64 },
+        { x: 1.06, y: 0.24 },
       ];
       for (const pt of posts) {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.04, 0.44, 8), this.driftwoodMat);
-        post.position.set(pt.x, pt.y + 0.19, sz);
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.042, 0.46, 8), this.driftwoodMat);
+        post.position.set(pt.x, pt.y + 0.2, sz);
         post.castShadow = true;
         g.add(post);
       }
       for (const side of [-1, 1]) {
-        const beam = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.05, 0.05), this.driftwoodMat);
-        beam.position.set(side * 0.51, 0.54, sz);
-        beam.rotation.z = -side * 0.3;
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.052, 0.052), this.driftwoodMat);
+        beam.position.set(side * 0.53, 0.65, sz);
+        beam.rotation.z = -side * 0.34;
         beam.castShadow = true;
         g.add(beam);
       }
@@ -1128,7 +1238,12 @@ export class PropsAndWildlife {
     return g;
   }
 
-  public update(elapsed: number, dt: number, lanternIntensity: number): void {
+  public update(
+    elapsed: number,
+    dt: number,
+    lanternIntensity: number,
+    getCrownHeight?: (wx: number, wz: number) => number
+  ): void {
     this.grassUniform.uTime.value = elapsed;
     this.grassMesh.visible = true;
 
@@ -1155,24 +1270,69 @@ export class PropsAndWildlife {
       const sandY = this.sandField.getHeightAt(p.x, p.z);
       if (p.floats) {
         const waterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
-        if (waterY > sandY + 0.04) {
+        const depth = waterY - sandY;
+        if (depth < 0.09) {
+          // If a mold or sculpt filled in water beneath the boat, smoothly relocate to nearest deep open water!
+          let bestX = p.x;
+          let bestZ = p.z;
+          let bestD = depth;
+          for (let ring = 1; ring <= 8; ring++) {
+            const rad = ring * 0.72;
+            for (let k = 0; k < 14; k++) {
+              const ang = (k / 14) * Math.PI * 2;
+              const tx = THREE.MathUtils.clamp(p.x + Math.cos(ang) * rad, -8.5, 8.5);
+              const tz = THREE.MathUtils.clamp(p.z + Math.sin(ang) * rad, -4.0, 7.6);
+              const d = this.sandField.getWaterSurfaceAt(tx, tz) - this.sandField.getHeightAt(tx, tz);
+              if (d > bestD) {
+                bestD = d;
+                bestX = tx;
+                bestZ = tz;
+              }
+            }
+            if (bestD >= 0.16) break;
+          }
+          if (bestD >= 0.11) {
+            p.x = THREE.MathUtils.lerp(p.x, bestX, Math.min(1, dt * 6));
+            p.z = THREE.MathUtils.lerp(p.z, bestZ, Math.min(1, dt * 6));
+            p.mesh.position.x = p.x;
+            p.mesh.position.z = p.z;
+          }
+        }
+        const liveSandY = this.sandField.getHeightAt(p.x, p.z);
+        const liveWaterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
+        if (liveWaterY > liveSandY + 0.04) {
           const bob = Math.sin(elapsed * 2.8 + p.phase) * 0.03;
-          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, waterY - 0.05 + bob, Math.min(1, dt * 8));
+          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, liveWaterY - 0.04 + bob, Math.min(1, dt * 8));
           p.mesh.rotation.z = Math.sin(elapsed * 2.2 + p.phase) * 0.07;
           p.mesh.rotation.x = Math.cos(elapsed * 1.7 + p.phase) * 0.05;
           p.mesh.rotation.y += Math.sin(elapsed * 0.6 + p.phase) * 0.14 * dt;
         } else {
-          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, sandY - 0.02, Math.min(1, dt * 8));
-          p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, 0.14, Math.min(1, dt * 4));
+          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, liveSandY + 0.02, Math.min(1, dt * 8));
+          p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, 0.12, Math.min(1, dt * 4));
           p.mesh.rotation.x = THREE.MathUtils.lerp(p.mesh.rotation.x, 0, Math.min(1, dt * 4));
         }
       } else if (p.kind === 'bridge') {
         const waterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
-        const bridgeY = Math.max(sandY, waterY - 0.08);
+        const cosR = Math.cos(p.rotationY);
+        const sinR = Math.sin(p.rotationY);
+        const end1 = this.sandField.getHeightAt(p.x + cosR * 1.0, p.z - sinR * 1.0);
+        const end2 = this.sandField.getHeightAt(p.x - cosR * 1.0, p.z + sinR * 1.0);
+        const bankMax = Math.max(end1, end2);
+        const bridgeY = Math.max(sandY + 0.06, waterY - 0.04, bankMax - 0.18);
         p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, bridgeY, Math.min(1, dt * 10));
       } else {
-        // Settle seamlessly right onto the sculpted sand castle or beach!
-        p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, sandY - 0.02, Math.min(1, dt * 10));
+        // Settle seamlessly right onto the sculpted sand castle roof or beach & conform shells/starfish to slope!
+        const crownY = getCrownHeight ? getCrownHeight(p.x, p.z) : -999;
+        const onCastle = crownY > sandY;
+        const supportY = Math.max(sandY - 0.015, crownY - 0.02);
+        p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, supportY, Math.min(1, dt * 10));
+
+        if (!onCastle && (p.kind === 'starfish' || p.kind === 'conch' || p.kind === 'scallop' || p.kind === 'seaglass')) {
+          const n = this.sandField.getNormalAt(p.x, p.z);
+          const qSlope = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+          const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), p.rotationY);
+          p.mesh.quaternion.copy(qSlope).multiply(qYaw);
+        }
       }
     }
 

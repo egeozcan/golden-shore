@@ -12,6 +12,8 @@ export interface LoadedTextures {
   rockGranite: PBRTextureSet;
   driftwood: PBRTextureSet;
   shellNacre: PBRTextureSet;
+  skyDay: THREE.Texture;
+  skySunset: THREE.Texture;
   softCircle: THREE.Texture;
   sparkle: THREE.Texture;
 }
@@ -47,7 +49,6 @@ function createSparkleTexture(): THREE.Texture {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 128, 128);
 
-  // Crisp 4-point star flare
   ctx.fillStyle = 'rgba(255,255,255,0.95)';
   ctx.beginPath();
   ctx.moveTo(64, 8);
@@ -67,13 +68,13 @@ export async function loadAllTextures(renderer: THREE.WebGLRenderer): Promise<Lo
   const loader = new THREE.TextureLoader();
   const maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy());
 
-  const loadTex = (url: string, isSRGB: boolean): Promise<THREE.Texture> =>
+  const loadTex = (url: string, isSRGB: boolean, repeat = true): Promise<THREE.Texture> =>
     new Promise((resolve, reject) => {
       loader.load(
         url,
         (tex) => {
-          tex.wrapS = THREE.RepeatWrapping;
-          tex.wrapT = THREE.RepeatWrapping;
+          tex.wrapS = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+          tex.wrapT = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
           tex.anisotropy = maxAniso;
           tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
           tex.needsUpdate = true;
@@ -93,13 +94,18 @@ export async function loadAllTextures(renderer: THREE.WebGLRenderer): Promise<Lo
     return { albedo, normal, roughness };
   };
 
-  const [sandDry, sandWet, rockGranite, driftwood, shellNacre] = await Promise.all([
+  const [sandDry, sandWet, rockGranite, driftwood, shellNacre, skyDay, skySunset] = await Promise.all([
     loadSet('sand_dry'),
     loadSet('sand_wet'),
     loadSet('rock_granite'),
     loadSet('driftwood'),
     loadSet('shell_nacre'),
+    loadTex('./textures/sky_day.webp', true, false),
+    loadTex('./textures/sky_sunset.webp', true, false),
   ]);
+
+  skyDay.wrapS = THREE.RepeatWrapping;
+  skySunset.wrapS = THREE.RepeatWrapping;
 
   return {
     sandDry,
@@ -107,6 +113,8 @@ export async function loadAllTextures(renderer: THREE.WebGLRenderer): Promise<Lo
     rockGranite,
     driftwood,
     shellNacre,
+    skyDay,
+    skySunset,
     softCircle: createSoftCircleTexture(),
     sparkle: createSparkleTexture(),
   };

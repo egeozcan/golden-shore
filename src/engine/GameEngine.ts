@@ -1,4 +1,8 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type {
   BlueprintId,
   CameraPreset,
@@ -27,8 +31,8 @@ interface ActivePointer {
 
 /**
  * Main Golden Shore 3D Sandbox Game Engine.
- * Orchestrates AAA WebGL2 rendering, touch-first single/multi-finger gestures,
- * deformable sand physics, ocean swash, castle molds, 3D props, wildlife, and foley audio.
+ * Runs a full AAA WebGL2 post-processing pipeline (RenderPass -> subtle UnrealBloomPass -> ACES OutputPass),
+ * panoramic PMREM IBL, triplanar deformable sand, feathered ocean swash, and touch-first controls.
  */
 export class GameEngine {
   public readonly sound = new SoundEngine();
@@ -36,6 +40,8 @@ export class GameEngine {
   private readonly canvas: HTMLCanvasElement;
   private readonly callbacks: GameCallbacks;
   private renderer!: THREE.WebGLRenderer;
+  private composer!: EffectComposer;
+  private bloomPass!: UnrealBloomPass;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
 
@@ -49,24 +55,21 @@ export class GameEngine {
   private cursors!: ToolCursors;
   private blueprints!: BlueprintSystem;
 
-  // Tool state
   public activeTool: ToolId = 'mold';
   public activeMold: MoldId = 'tower';
   public activeProp: PropId = 'flag_red';
   public cameraPreset: CameraPreset = 'play';
   public started = false;
 
-  // Smooth orbital camera controller (forgiving preschool bounds)
   private camTarget = new THREE.Vector3(0, 0.55, 0.2);
   private camTargetGoal = new THREE.Vector3(0, 0.55, 0.2);
   private camAzimuth = 0.0;
   private camAzimuthGoal = 0.0;
-  private camPolar = 0.86; // radians from +Y
-  private camPolarGoal = 0.86;
-  private camDist = 16.5;
-  private camDistGoal = 16.5;
+  private camPolar = 0.88;
+  private camPolarGoal = 0.88;
+  private camDist = 15.8;
+  private camDistGoal = 15.8;
 
-  // Touch & pointer gesture state
   private readonly pointers = new Map<number, ActivePointer>();
   private isSculpting = false;
   private isOrbitingMouse = false;
@@ -102,22 +105,23 @@ export class GameEngine {
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 1.0;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.2, 320);
+    this.camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.2, 320);
 
-    // Load photorealistic Nano Banana PBR textures
+    // Load photorealistic Nano Banana PBR textures & sky panoramas
     this.textures = await loadAllTextures(this.renderer);
 
     // Build all AAA world systems
-    this.sky = new SkySystem(this.scene, this.renderer);
+    this.sky = new SkySystem(this.scene, this.renderer, this.textures);
     this.sandField = new SandField(this.textures);
     this.scene.add(this.sandField.mesh);
 
@@ -130,16 +134,29 @@ export class GameEngine {
 
     this.cursors.setTool(this.activeTool, this.activeMold, this.activeProp);
 
-    // Sculpt a delightful welcoming starter sandcastle diorama by the cove!
+    // AAA Post-Processing Pipeline (subtle sunlit glint & twilight lantern/biolum bloom + ACES output!)
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.setPixelRatio(dpr);
+    this.composer.setSize(window.innerWidth, window.innerHeight);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      0.22, // subtle cinematic bloom strength
+      0.55, // soft radius
+      0.92 // high threshold so only bright sun glints, lanterns & biolum glow!
+    );
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
+
+    // Build welcoming photorealistic starter sandcastle diorama!
     this.buildWelcomeDiorama();
 
-    // Start in golden-lit cinematic intro orbit until the child taps PLAY
-    this.camAzimuth = 0.26;
-    this.camAzimuthGoal = 0.26;
+    this.camAzimuth = 0.22;
+    this.camAzimuthGoal = 0.22;
     this.camPolar = 0.96;
     this.camPolarGoal = 0.96;
-    this.camDist = 15.2;
-    this.camDistGoal = 15.2;
+    this.camDist = 14.8;
+    this.camDistGoal = 14.8;
     this.updateCameraTransform(1);
 
     this.bindEvents();
@@ -147,38 +164,34 @@ export class GameEngine {
     this.loop();
   }
 
-  /** Builds a charming sunlit starter sandcastle + moat + shells so the beach feels alive immediately! */
+  /** Sculpts a breathtaking organic starter sandcastle, moat, bridge, boat & beach treasures! */
   private buildWelcomeDiorama(): void {
-    // Gentle welcoming crescent water moat in front of the castle plateau!
+    // Gentle welcoming crescent water moat in front of the sandcastle plateau
     for (let i = -9; i <= 9; i++) {
-      const a = (i / 9) * 1.12;
-      const mx = Math.sin(a) * 4.15;
-      const mz = -1.1 + Math.cos(a) * 3.85;
-      this.sandField.digSand(mx, mz, 0.98, 0.9, 0.55);
-      this.sandField.pourWater(mx, mz, 0.98, 0.72);
+      const a = (i / 9) * 1.1;
+      const mx = Math.sin(a) * 4.35;
+      const mz = -1.15 + Math.cos(a) * 3.95;
+      this.sandField.digSand(mx, mz, 0.96, 0.88, 0.55);
+      this.sandField.pourWater(mx, mz, 0.96, 0.72);
     }
 
-    // Stamp the starter royal keep & flanking towers cleanly once via MoldSystem!
-    this.molds.triggerMoldStamp(0.0, -1.65, 'keep', 0.08);
-    this.molds.triggerMoldStamp(-2.85, -0.75, 'tower', 0);
-    this.molds.triggerMoldStamp(2.85, -0.75, 'tower', 0);
-    // Fast-forward starter bucket animations so castle is already built at frame 1
-    for (let step = 0; step < 30; step++) {
-      this.molds.update(0.05);
-    }
+    // Stamp realistic organic wet-sand royal keep & flanking round towers seamlessly into the sand!
+    this.molds.triggerMoldStamp(0.0, -1.65, 'keep', 0.08, true);
+    this.molds.triggerMoldStamp(-3.05, -0.75, 'tower', 0.0, true);
+    this.molds.triggerMoldStamp(3.05, -0.75, 'tower', 0.0, true);
 
-    // Starter props: fluttering castle flags atop keep & towers, driftwood bridge over moat, bobbing boat, starfish & conch!
+    // Starter props settling naturally on the sculpted sand & water
     this.world.placeProp('flag_red', 0.0, -1.65, 0.2);
-    this.world.placeProp('flag_gold', -2.85, -0.75, 0.4);
-    this.world.placeProp('flag_blue', 2.85, -0.75, -0.3);
+    this.world.placeProp('flag_gold', -3.05, -0.75, 0.4);
+    this.world.placeProp('flag_blue', 3.05, -0.75, -0.3);
     this.world.placeProp('bridge', 0.0, 2.75, Math.PI / 2);
-    this.world.placeProp('boat', 2.25, 2.2, -0.4);
-    this.world.placeProp('starfish', -4.8, 1.3, 0.6);
-    this.world.placeProp('conch', 4.8, 1.1, -0.8);
-    this.world.placeProp('lantern', -4.2, -2.2, 0.2);
-    this.world.placeProp('lantern', 4.2, -2.2, -0.2);
-    // Snap initial prop positions onto castle roofs & water cleanly
-    this.world.update(0, 1.0, 0, (x, z) => this.molds.getCrownSurfaceAt(x, z));
+    this.world.placeProp('boat', 2.35, 2.2, -0.4);
+    this.world.placeProp('starfish', -5.0, 1.35, 0.6);
+    this.world.placeProp('conch', 4.9, 1.15, -0.8);
+    this.world.placeProp('scallop', -4.2, 2.55, 0.35);
+    this.world.placeProp('lantern', -4.4, -2.2, 0.2);
+    this.world.placeProp('lantern', 4.4, -2.2, -0.2);
+    this.world.update(0, 1.0, 0);
   }
 
   public startGame(): void {
@@ -223,19 +236,18 @@ export class GameEngine {
     this.cameraPreset = preset;
     if (preset === 'play') {
       this.camAzimuthGoal = 0.0;
-      this.camPolarGoal = 0.84;
-      this.camDistGoal = 16.4;
-      this.camTargetGoal.set(0, 0.55, 0.25);
+      this.camPolarGoal = 0.86;
+      this.camDistGoal = 15.8;
+      this.camTargetGoal.set(0, 0.55, 0.2);
     } else if (preset === 'hero') {
-      this.camAzimuthGoal = 0.36;
+      this.camAzimuthGoal = 0.34;
       this.camPolarGoal = 1.24;
-      this.camDistGoal = 11.4;
-      this.camTargetGoal.set(0, 0.92, -0.35);
+      this.camDistGoal = 10.6;
+      this.camTargetGoal.set(0, 0.82, -0.35);
     } else {
-      // Bird's-eye top-down sandbox view!
       this.camAzimuthGoal = 0.0;
-      this.camPolarGoal = 0.26;
-      this.camDistGoal = 18.8;
+      this.camPolarGoal = 0.28;
+      this.camDistGoal = 18.2;
       this.camTargetGoal.set(0, 0.4, -0.2);
     }
     this.sound.playUiPop(0.95);
@@ -288,10 +300,13 @@ export class GameEngine {
     return next;
   }
 
-  /** Renders a crisp high-res postcard snapshot dataURL of the beach creation! */
   public capturePostcard(): string {
     this.cursors.hide();
-    this.renderer.render(this.scene, this.camera);
+    if (this.sky.biolumIntensity > 0.08 || this.sky.lanternIntensity > 0.5) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
     this.sound.playShutter();
     return this.canvas.toDataURL('image/png');
   }
@@ -309,10 +324,14 @@ export class GameEngine {
   private onResize = (): void => {
     const w = window.innerWidth;
     const h = window.innerHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(dpr);
+    this.composer.setSize(w, h);
+    this.composer.setPixelRatio(dpr);
+    this.bloomPass.setSize(w, h);
   };
 
   private raycastSand(clientX: number, clientY: number, out: THREE.Vector3): boolean {
@@ -320,9 +339,7 @@ export class GameEngine {
     this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.ndc, this.camera);
-    const targets: THREE.Object3D[] =
-      this.activeTool === 'prop' ? [this.molds.crownGroup, this.sandField.mesh] : [this.sandField.mesh];
-    const hits = this.raycaster.intersectObjects(targets, true);
+    const hits = this.raycaster.intersectObject(this.sandField.mesh, false);
     if (hits.length > 0) {
       out.copy(hits[0].point);
       return true;
@@ -336,7 +353,6 @@ export class GameEngine {
     this.canvas.setPointerCapture(e.pointerId);
     this.pointers.set(e.pointerId, { id: e.pointerId, x: e.clientX, y: e.clientY });
 
-    // Right-click or middle-click orbits camera on desktop
     if (e.button === 2 || e.button === 1) {
       this.isOrbitingMouse = true;
       this.prevMouseX = e.clientX;
@@ -346,7 +362,6 @@ export class GameEngine {
       return;
     }
 
-    // Two-finger pinch/orbit on touch devices!
     if (this.pointers.size >= 2) {
       this.isSculpting = false;
       this.sound.stopToolLoop();
@@ -358,25 +373,24 @@ export class GameEngine {
       return;
     }
 
-    // Single finger / left-click sculpt or stamp!
     if (this.raycastSand(e.clientX, e.clientY, this.lastHitPoint)) {
       this.hasLastHit = true;
       this.prevSculptPoint.copy(this.lastHitPoint);
 
-      // Cute hermit crab tickle check!
       if (this.world.interactNearCrabs(this.lastHitPoint.x, this.lastHitPoint.z)) {
         this.sound.playCrabChirp();
       }
 
       if (this.activeTool === 'mold') {
-        this.sandField.pushUndo();
-        this.callbacks.onUndoDepthChange(this.sandField.getUndoDepth());
-        const rot = this.activeMold === 'wall' ? this.moldRotateAngle : (Math.random() - 0.5) * 0.4;
-        this.moldRotateAngle = (this.moldRotateAngle + Math.PI / 4) % Math.PI;
-        this.molds.triggerMoldStamp(this.lastHitPoint.x, this.lastHitPoint.z, this.activeMold, rot);
-        this.sound.playMoldStamp();
-        this.checkBlueprint('mold', this.lastHitPoint.x, this.lastHitPoint.z);
-        this.cursors.setPosition(this.lastHitPoint.x, this.lastHitPoint.y, this.lastHitPoint.z, true, rot);
+        const rot = this.activeMold === 'wall' ? this.moldRotateAngle : (Math.random() - 0.5) * 0.35;
+        if (this.molds.triggerMoldStamp(this.lastHitPoint.x, this.lastHitPoint.z, this.activeMold, rot)) {
+          this.sandField.pushUndo();
+          this.callbacks.onUndoDepthChange(this.sandField.getUndoDepth());
+          this.moldRotateAngle = (this.moldRotateAngle + Math.PI / 4) % Math.PI;
+          this.sound.playMoldStamp();
+          this.checkBlueprint('mold', this.lastHitPoint.x, this.lastHitPoint.z);
+          this.cursors.setPosition(this.lastHitPoint.x, this.lastHitPoint.y, this.lastHitPoint.z, true, rot);
+        }
       } else if (this.activeTool === 'prop') {
         const rot = this.activeProp === 'bridge' ? this.moldRotateAngle : Math.random() * Math.PI * 2;
         this.moldRotateAngle = (this.moldRotateAngle + Math.PI / 4) % Math.PI;
@@ -385,7 +399,6 @@ export class GameEngine {
         this.checkBlueprint('prop', this.lastHitPoint.x, this.lastHitPoint.z);
         this.cursors.setPosition(this.lastHitPoint.x, this.lastHitPoint.y, this.lastHitPoint.z, true, rot);
       } else {
-        // Continuous sculpt tool (pour, dig, water, rake, smooth)
         this.sandField.pushUndo();
         this.callbacks.onUndoDepthChange(this.sandField.getUndoDepth());
         this.isSculpting = true;
@@ -412,7 +425,6 @@ export class GameEngine {
       return;
     }
 
-    // Two-finger smooth orbit + pinch zoom
     if (this.pointers.size >= 2) {
       const [p1, p2] = Array.from(this.pointers.values());
       const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
@@ -433,7 +445,6 @@ export class GameEngine {
       return;
     }
 
-    // Hover preview / sculpting raycast
     if (this.raycastSand(e.clientX, e.clientY, this.lastHitPoint)) {
       this.hasLastHit = true;
       const dx = this.lastHitPoint.x - this.prevSculptPoint.x;
@@ -532,11 +543,10 @@ export class GameEngine {
   }
 
   private updateCameraTransform(dt: number): void {
-    // Before start, gently drift camera around the sunlit cove
     if (!this.started) {
       const t = this.clock.getElapsedTime();
-      this.camAzimuthGoal = Math.sin(t * 0.22) * 0.42;
-      this.camPolarGoal = 0.94 + Math.sin(t * 0.35) * 0.05;
+      this.camAzimuthGoal = Math.sin(t * 0.22) * 0.36;
+      this.camPolarGoal = 0.94 + Math.sin(t * 0.35) * 0.04;
     }
 
     const damp = 1 - Math.exp(-dt * 6.5);
@@ -565,11 +575,12 @@ export class GameEngine {
     this.updateCameraTransform(dt);
     this.applyContinuousSculpt(dt);
 
-    // Update sky, lighting & IBL
     this.sky.update(elapsed, dt, this.camera.position);
     const atm = this.sky.getAtmosphere();
 
-    // Update ocean & swash waves (syncs with SandField moisture & audio surf!)
+    // Gently boost bloom during sunset/twilight so lanterns & bioluminescence shimmer cinematically!
+    this.bloomPass.strength = 0.16 + this.sky.biolumIntensity * 0.26 + this.sky.lanternIntensity * 0.04;
+
     this.ocean.update(
       elapsed,
       dt,
@@ -583,15 +594,21 @@ export class GameEngine {
     );
     this.sound.updateOceanSwash(this.ocean.swashIntensity, this.sky.currentTimeOfDay === 'twilight');
 
-    // Update sand physics, molds, props, wildlife, particles, cursors & blueprints
     this.sandField.update(elapsed, dt, this.sky.sunDirection, this.ocean.currentSwashZ, this.sky.biolumIntensity);
     this.molds.update(dt);
-    this.world.update(elapsed, dt, this.sky.lanternIntensity, (x, z) => this.molds.getCrownSurfaceAt(x, z));
+    this.world.update(elapsed, dt, this.sky.lanternIntensity);
     this.particles.update(elapsed, dt, this.sky.biolumIntensity);
     this.cursors.update(elapsed, dt);
     this.blueprints.update(elapsed);
 
-    this.renderer.render(this.scene, this.camera);
+    // Silky-fast hardware MSAA direct render in daylight (razor sharp & 60 FPS on phones/tablets),
+    // and cinematic UnrealBloomPass at Sunset & Twilight for glowing lanterns & bioluminescence!
+    if (this.sky.biolumIntensity > 0.08 || this.sky.lanternIntensity > 0.5) {
+      this.bloomPass.strength = 0.14 + this.sky.biolumIntensity * 0.28 + this.sky.lanternIntensity * 0.04;
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   };
 
   public dispose(): void {

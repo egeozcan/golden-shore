@@ -1,12 +1,15 @@
 import * as THREE from 'three';
 import type { TimeOfDay } from '../types';
+import type { LoadedTextures } from './TextureLoader';
 
 interface SkyPreset {
   sunElevationDeg: number;
   sunAzimuthDeg: number;
+  sunsetMix: number;
+  skyTint: THREE.Color;
+  skyBrightness: number;
   zenithColor: THREE.Color;
   horizonColor: THREE.Color;
-  sunGlowColor: THREE.Color;
   sunLightColor: THREE.Color;
   sunIntensity: number;
   hemiSkyColor: THREE.Color;
@@ -14,8 +17,6 @@ interface SkyPreset {
   hemiIntensity: number;
   fogColor: THREE.Color;
   fogDensity: number;
-  cloudTint: THREE.Color;
-  cloudOpacity: number;
   starIntensity: number;
   biolumIntensity: number;
   lanternIntensity: number;
@@ -24,87 +25,92 @@ interface SkyPreset {
 
 const PRESETS: Record<TimeOfDay, SkyPreset> = {
   morning: {
-    sunElevationDeg: 26,
-    sunAzimuthDeg: 38,
-    zenithColor: new THREE.Color('#2d86d6'),
-    horizonColor: new THREE.Color('#fde8cf'),
-    sunGlowColor: new THREE.Color('#fff2cc'),
-    sunLightColor: new THREE.Color('#fff1d6'),
-    sunIntensity: 2.25,
-    hemiSkyColor: new THREE.Color('#9cd3ff'),
-    hemiGroundColor: new THREE.Color('#c89c64'),
-    hemiIntensity: 0.78,
-    fogColor: new THREE.Color('#f4e2ce'),
-    fogDensity: 0.0068,
-    cloudTint: new THREE.Color('#fff6ea'),
-    cloudOpacity: 0.58,
+    sunElevationDeg: 28,
+    sunAzimuthDeg: 42,
+    sunsetMix: 0.25,
+    skyTint: new THREE.Color('#fff5e8'),
+    skyBrightness: 1.02,
+    zenithColor: new THREE.Color('#4a95d6'),
+    horizonColor: new THREE.Color('#f6e2cb'),
+    sunLightColor: new THREE.Color('#ffeed4'),
+    sunIntensity: 2.35,
+    hemiSkyColor: new THREE.Color('#a8d6f5'),
+    hemiGroundColor: new THREE.Color('#c99f6c'),
+    hemiIntensity: 0.72,
+    fogColor: new THREE.Color('#e8decb'),
+    fogDensity: 0.0058,
     starIntensity: 0.0,
     biolumIntensity: 0.0,
     lanternIntensity: 0.0,
-    exposure: 1.06,
+    exposure: 1.0,
   },
   noon: {
-    sunElevationDeg: 52,
-    sunAzimuthDeg: -24,
-    zenithColor: new THREE.Color('#1374d4'),
-    horizonColor: new THREE.Color('#c8ecff'),
-    sunGlowColor: new THREE.Color('#fffbe6'),
-    sunLightColor: new THREE.Color('#fffaf0'),
-    sunIntensity: 2.45,
-    hemiSkyColor: new THREE.Color('#9ed4ff'),
-    hemiGroundColor: new THREE.Color('#cca168'),
-    hemiIntensity: 0.82,
-    fogColor: new THREE.Color('#cfeaf8'),
-    fogDensity: 0.0052,
-    cloudTint: new THREE.Color('#ffffff'),
-    cloudOpacity: 0.5,
+    sunElevationDeg: 46,
+    sunAzimuthDeg: -34,
+    sunsetMix: 0.0,
+    skyTint: new THREE.Color('#ffffff'),
+    skyBrightness: 1.05,
+    zenithColor: new THREE.Color('#2d7ec8'),
+    horizonColor: new THREE.Color('#d4e7f0'),
+    sunLightColor: new THREE.Color('#fff9ed'),
+    sunIntensity: 2.65,
+    hemiSkyColor: new THREE.Color('#a6d4f2'),
+    hemiGroundColor: new THREE.Color('#c79f6b'),
+    hemiIntensity: 0.74,
+    fogColor: new THREE.Color('#cfe1ea'),
+    fogDensity: 0.0046,
     starIntensity: 0.0,
     biolumIntensity: 0.0,
     lanternIntensity: 0.0,
-    exposure: 1.05,
+    exposure: 1.0,
   },
   sunset: {
-    sunElevationDeg: 11,
-    sunAzimuthDeg: -145,
-    zenithColor: new THREE.Color('#273b7a'),
-    horizonColor: new THREE.Color('#ff8e4d'),
-    sunGlowColor: new THREE.Color('#ffd37a'),
-    sunLightColor: new THREE.Color('#ff9d54'),
+    sunElevationDeg: 13,
+    sunAzimuthDeg: -140,
+    sunsetMix: 1.0,
+    skyTint: new THREE.Color('#ffdfb8'),
+    skyBrightness: 1.08,
+    zenithColor: new THREE.Color('#424c78'),
+    horizonColor: new THREE.Color('#f4a261'),
+    sunLightColor: new THREE.Color('#ffaa5e'),
     sunIntensity: 2.55,
-    hemiSkyColor: new THREE.Color('#ff9d76'),
-    hemiGroundColor: new THREE.Color('#8f5a38'),
-    hemiIntensity: 0.74,
-    fogColor: new THREE.Color('#f49a6a'),
-    fogDensity: 0.0085,
-    cloudTint: new THREE.Color('#ffba87'),
-    cloudOpacity: 0.65,
-    starIntensity: 0.12,
-    biolumIntensity: 0.18,
-    lanternIntensity: 1.15,
-    exposure: 1.08,
+    hemiSkyColor: new THREE.Color('#f2a07b'),
+    hemiGroundColor: new THREE.Color('#7a5136'),
+    hemiIntensity: 0.68,
+    fogColor: new THREE.Color('#df996c'),
+    fogDensity: 0.0068,
+    starIntensity: 0.14,
+    biolumIntensity: 0.16,
+    lanternIntensity: 1.25,
+    exposure: 1.04,
   },
   twilight: {
-    sunElevationDeg: 22,
-    sunAzimuthDeg: -118,
-    zenithColor: new THREE.Color('#060d24'),
-    horizonColor: new THREE.Color('#1b335c'),
-    sunGlowColor: new THREE.Color('#a4d4ff'),
-    sunLightColor: new THREE.Color('#8bb8f8'),
-    sunIntensity: 1.15,
-    hemiSkyColor: new THREE.Color('#244378'),
-    hemiGroundColor: new THREE.Color('#1c263b'),
-    hemiIntensity: 0.65,
-    fogColor: new THREE.Color('#122342'),
-    fogDensity: 0.0095,
-    cloudTint: new THREE.Color('#324d7a'),
-    cloudOpacity: 0.42,
+    sunElevationDeg: 24,
+    sunAzimuthDeg: -115,
+    sunsetMix: 0.65,
+    skyTint: new THREE.Color('#1d3566'),
+    skyBrightness: 0.34,
+    zenithColor: new THREE.Color('#09142c'),
+    horizonColor: new THREE.Color('#1d355c'),
+    sunLightColor: new THREE.Color('#9bc2f7'),
+    sunIntensity: 1.1,
+    hemiSkyColor: new THREE.Color('#2b4c80'),
+    hemiGroundColor: new THREE.Color('#242f44'),
+    hemiIntensity: 0.62,
+    fogColor: new THREE.Color('#142442'),
+    fogDensity: 0.0085,
     starIntensity: 1.0,
     biolumIntensity: 1.0,
-    lanternIntensity: 2.4,
-    exposure: 1.18,
+    lanternIntensity: 2.5,
+    exposure: 1.14,
   },
 };
 
+/**
+ * Photorealistic Panoramic Coastal Sky & Dynamic PMREM IBL Lighting Rig.
+ * Uses real equirectangular Mediterranean day & sunset panoramas so water,
+ * wet sand, sea glass, seashells, and pebbles reflect real sunlit clouds & sea horizon!
+ */
 export class SkySystem {
   public readonly sunLight: THREE.DirectionalLight;
   public readonly hemiLight: THREE.HemisphereLight;
@@ -133,19 +139,20 @@ export class SkySystem {
   private envNeedsUpdate = true;
   private envUpdateCooldown = 0;
 
-  constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
+  constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer, textures: LoadedTextures) {
     this.scene = scene;
     this.renderer = renderer;
 
     this.uniforms = {
       uTime: { value: 0 },
-      uSunDir: { value: new THREE.Vector3(0.4, 0.7, -0.5).normalize() },
+      uSkyDay: { value: textures.skyDay },
+      uSkySunset: { value: textures.skySunset },
+      uSunsetMix: { value: 0 },
+      uSkyTint: { value: PRESETS.noon.skyTint.clone() },
+      uSkyBrightness: { value: 1.05 },
+      uStarIntensity: { value: 0 },
       uZenithColor: { value: PRESETS.noon.zenithColor.clone() },
       uHorizonColor: { value: PRESETS.noon.horizonColor.clone() },
-      uSunGlowColor: { value: PRESETS.noon.sunGlowColor.clone() },
-      uCloudTint: { value: PRESETS.noon.cloudTint.clone() },
-      uCloudOpacity: { value: PRESETS.noon.cloudOpacity },
-      uStarIntensity: { value: 0 },
     };
 
     const skyGeo = new THREE.SphereGeometry(220, 48, 32);
@@ -164,12 +171,11 @@ export class SkySystem {
       `,
       fragmentShader: /* glsl */ `
         uniform float uTime;
-        uniform vec3 uSunDir;
-        uniform vec3 uZenithColor;
-        uniform vec3 uHorizonColor;
-        uniform vec3 uSunGlowColor;
-        uniform vec3 uCloudTint;
-        uniform float uCloudOpacity;
+        uniform sampler2D uSkyDay;
+        uniform sampler2D uSkySunset;
+        uniform float uSunsetMix;
+        uniform vec3 uSkyTint;
+        uniform float uSkyBrightness;
         uniform float uStarIntensity;
         varying vec3 vWorldDir;
 
@@ -179,70 +185,24 @@ export class SkySystem {
           return fract(p.x * p.y);
         }
 
-        float noise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          float a = hash21(i);
-          float b = hash21(i + vec2(1.0, 0.0));
-          float c = hash21(i + vec2(0.0, 1.0));
-          float d = hash21(i + vec2(1.0, 1.0));
-          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-        }
-
-        float fbm(vec2 p) {
-          float v = 0.0;
-          float a = 0.5;
-          mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-          for (int i = 0; i < 5; i++) {
-            v += a * noise(p);
-            p = rot * p * 2.04 + vec2(17.1, 31.7);
-            a *= 0.5;
-          }
-          return v;
-        }
-
         void main() {
           vec3 dir = normalize(vWorldDir);
-          float h = clamp(dir.y, 0.0, 1.0);
+          float u = atan(dir.x, dir.z) / 6.2831853 + 0.5 + uTime * 0.0012;
+          float v = asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265 + 0.5;
+          vec2 uv = vec2(fract(u), clamp(v, 0.002, 0.998));
 
-          // Rayleigh-inspired vertical sky gradient
-          float horizonBand = pow(1.0 - h, 2.8);
-          vec3 sky = mix(uZenithColor, uHorizonColor, horizonBand);
+          vec3 dayCol = texture2D(uSkyDay, uv).rgb;
+          vec3 sunCol = texture2D(uSkySunset, uv).rgb;
+          vec3 sky = mix(dayCol, sunCol, uSunsetMix) * uSkyTint * uSkyBrightness;
 
-          // Subtle lower hemisphere water bounce below horizon
-          if (dir.y < 0.0) {
-            sky = mix(uHorizonColor, uZenithColor * 0.45, clamp(-dir.y * 3.5, 0.0, 1.0));
-          }
-
-          // Mie sun/moon atmospheric scatter + crisp celestial disk
-          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-          float mieWide = pow(sunDot, 5.0) * 0.42;
-          float mieTight = pow(sunDot, 64.0) * 0.85;
-          float disk = smoothstep(0.9985, 0.9994, sunDot) * 2.6;
-          sky += uSunGlowColor * (mieWide + mieTight + disk);
-
-          // Soft coastal cumulus clouds above horizon
-          if (dir.y > 0.02) {
-            vec2 cloudUV = dir.xz / (dir.y + 0.22) * 1.15;
-            cloudUV += vec2(uTime * 0.0085, uTime * 0.0032);
-            float c1 = fbm(cloudUV * 1.35);
-            float c2 = fbm(cloudUV * 2.8 - vec2(uTime * 0.005, 0.0));
-            float cloudShape = smoothstep(0.46, 0.78, c1 * 0.72 + c2 * 0.28);
-            float horizonFade = smoothstep(0.02, 0.19, dir.y);
-            // Warm silver-lining toward sun
-            vec3 cloudCol = uCloudTint + uSunGlowColor * pow(sunDot, 6.0) * 0.45;
-            sky = mix(sky, cloudCol, cloudShape * horizonFade * uCloudOpacity);
-          }
-
-          // Twinkling night stars at twilight
-          if (uStarIntensity > 0.01 && dir.y > 0.04) {
-            vec2 starCell = floor((dir.xz / (dir.y + 0.5)) * 180.0);
+          // Twinkling coastal night stars during twilight
+          if (uStarIntensity > 0.02 && dir.y > 0.04) {
+            vec2 starCell = floor((dir.xz / (dir.y + 0.5)) * 185.0);
             float rnd = hash21(starCell);
-            if (rnd > 0.991) {
-              float twinkle = 0.6 + 0.4 * sin(uTime * (2.5 + rnd * 10.0) + rnd * 90.0);
-              float starVis = smoothstep(0.05, 0.35, dir.y) * uStarIntensity;
-              sky += vec3(0.95, 0.97, 1.0) * twinkle * starVis * 1.6;
+            if (rnd > 0.9915) {
+              float twinkle = 0.55 + 0.45 * sin(uTime * (2.2 + rnd * 9.0) + rnd * 80.0);
+              float vis = smoothstep(0.05, 0.35, dir.y) * uStarIntensity;
+              sky += vec3(0.95, 0.97, 1.0) * twinkle * vis * 1.65;
             }
           }
 
@@ -255,7 +215,7 @@ export class SkySystem {
     this.skyMesh.renderOrder = -100;
     this.scene.add(this.skyMesh);
 
-    // Offscreen sky-only scene for fast PMREM IBL reflections
+    // Offscreen sky-only scene for crisp PMREM IBL reflections
     this.envScene = new THREE.Scene();
     this.envSkyMesh = new THREE.Mesh(new THREE.SphereGeometry(50, 24, 16), this.skyMaterial);
     this.envScene.add(this.envSkyMesh);
@@ -269,8 +229,8 @@ export class SkySystem {
     });
     this.cubeCamera = new THREE.CubeCamera(0.1, 100, this.cubeRenderTarget);
 
-    // Primary Sun / Moon directional light with ultra-crisp soft shadows
-    this.sunLight = new THREE.DirectionalLight('#fffaf0', 3.0);
+    // Primary Sun / Moon directional light with ultra-crisp 2048x2048 PCFSoft shadows
+    this.sunLight = new THREE.DirectionalLight('#fff9ed', 2.65);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.width = 2048;
     this.sunLight.shadow.mapSize.height = 2048;
@@ -281,19 +241,18 @@ export class SkySystem {
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.00035;
-    this.sunLight.shadow.normalBias = 0.032;
-    this.sunLight.shadow.radius = 2.5;
+    this.sunLight.shadow.bias = -0.0003;
+    this.sunLight.shadow.normalBias = 0.028;
+    this.sunLight.shadow.radius = 2.6;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Sky + warm golden sand bounce hemisphere light
-    this.hemiLight = new THREE.HemisphereLight('#a6ddff', '#e0b77c', 1.0);
+    this.hemiLight = new THREE.HemisphereLight('#a6d4f2', '#c79f6b', 0.74);
     this.scene.add(this.hemiLight);
 
-    // Soft ocean-side bounce fill light (non-shadowing)
-    this.fillLight = new THREE.DirectionalLight('#8ce0ff', 0.45);
-    this.fillLight.position.set(0, 6, 18);
+    // Soft ocean-side bounce fill light
+    this.fillLight = new THREE.DirectionalLight('#9ad9ee', 0.35);
+    this.fillLight.position.set(0, 5, 18);
     this.scene.add(this.fillLight);
 
     this.scene.fog = new THREE.FogExp2(PRESETS.noon.fogColor.getHex(), PRESETS.noon.fogDensity);
@@ -315,8 +274,7 @@ export class SkySystem {
 
   public cycleTimeOfDay(): TimeOfDay {
     const order: TimeOfDay[] = ['morning', 'noon', 'sunset', 'twilight'];
-    const idx = order.indexOf(this.currentTimeOfDay);
-    const next = order[(idx + 1) % order.length];
+    const next = order[(order.indexOf(this.currentTimeOfDay) + 1) % order.length];
     this.setTimeOfDay(next);
     return next;
   }
@@ -338,9 +296,11 @@ export class SkySystem {
     return {
       sunElevationDeg: THREE.MathUtils.lerp(a.sunElevationDeg, b.sunElevationDeg, s),
       sunAzimuthDeg: THREE.MathUtils.lerp(a.sunAzimuthDeg, b.sunAzimuthDeg, s),
+      sunsetMix: THREE.MathUtils.lerp(a.sunsetMix, b.sunsetMix, s),
+      skyTint: a.skyTint.clone().lerp(b.skyTint, s),
+      skyBrightness: THREE.MathUtils.lerp(a.skyBrightness, b.skyBrightness, s),
       zenithColor: a.zenithColor.clone().lerp(b.zenithColor, s),
       horizonColor: a.horizonColor.clone().lerp(b.horizonColor, s),
-      sunGlowColor: a.sunGlowColor.clone().lerp(b.sunGlowColor, s),
       sunLightColor: a.sunLightColor.clone().lerp(b.sunLightColor, s),
       sunIntensity: THREE.MathUtils.lerp(a.sunIntensity, b.sunIntensity, s),
       hemiSkyColor: a.hemiSkyColor.clone().lerp(b.hemiSkyColor, s),
@@ -348,8 +308,6 @@ export class SkySystem {
       hemiIntensity: THREE.MathUtils.lerp(a.hemiIntensity, b.hemiIntensity, s),
       fogColor: a.fogColor.clone().lerp(b.fogColor, s),
       fogDensity: THREE.MathUtils.lerp(a.fogDensity, b.fogDensity, s),
-      cloudTint: a.cloudTint.clone().lerp(b.cloudTint, s),
-      cloudOpacity: THREE.MathUtils.lerp(a.cloudOpacity, b.cloudOpacity, s),
       starIntensity: THREE.MathUtils.lerp(a.starIntensity, b.starIntensity, s),
       biolumIntensity: THREE.MathUtils.lerp(a.biolumIntensity, b.biolumIntensity, s),
       lanternIntensity: THREE.MathUtils.lerp(a.lanternIntensity, b.lanternIntensity, s),
@@ -371,13 +329,12 @@ export class SkySystem {
       Math.cos(elev) * Math.cos(azim)
     ).normalize();
 
-    (this.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDirection);
+    this.uniforms.uSunsetMix.value = THREE.MathUtils.lerp(a.sunsetMix, b.sunsetMix, s);
+    (this.uniforms.uSkyTint.value as THREE.Color).copy(a.skyTint).lerp(b.skyTint, s);
+    this.uniforms.uSkyBrightness.value = THREE.MathUtils.lerp(a.skyBrightness, b.skyBrightness, s);
+    this.uniforms.uStarIntensity.value = THREE.MathUtils.lerp(a.starIntensity, b.starIntensity, s);
     (this.uniforms.uZenithColor.value as THREE.Color).copy(a.zenithColor).lerp(b.zenithColor, s);
     (this.uniforms.uHorizonColor.value as THREE.Color).copy(a.horizonColor).lerp(b.horizonColor, s);
-    (this.uniforms.uSunGlowColor.value as THREE.Color).copy(a.sunGlowColor).lerp(b.sunGlowColor, s);
-    (this.uniforms.uCloudTint.value as THREE.Color).copy(a.cloudTint).lerp(b.cloudTint, s);
-    this.uniforms.uCloudOpacity.value = THREE.MathUtils.lerp(a.cloudOpacity, b.cloudOpacity, s);
-    this.uniforms.uStarIntensity.value = THREE.MathUtils.lerp(a.starIntensity, b.starIntensity, s);
 
     this.sunLight.position.copy(this.sunDirection).multiplyScalar(30);
     this.sunLight.color.copy(a.sunLightColor).lerp(b.sunLightColor, s);
@@ -388,7 +345,7 @@ export class SkySystem {
     this.hemiLight.intensity = THREE.MathUtils.lerp(a.hemiIntensity, b.hemiIntensity, s);
 
     this.fillLight.color.copy(this.uniforms.uHorizonColor.value as THREE.Color);
-    this.fillLight.intensity = THREE.MathUtils.lerp(0.5, 0.25, this.uniforms.uStarIntensity.value as number);
+    this.fillLight.intensity = THREE.MathUtils.lerp(0.38, 0.22, this.uniforms.uStarIntensity.value as number);
 
     if (this.scene.fog instanceof THREE.FogExp2) {
       this.scene.fog.color.copy(a.fogColor).lerp(b.fogColor, s);
@@ -422,7 +379,7 @@ export class SkySystem {
       zenith: this.uniforms.uZenithColor.value as THREE.Color,
       horizon: this.uniforms.uHorizonColor.value as THREE.Color,
       fogColor: fog ? fog.color : (this.uniforms.uHorizonColor.value as THREE.Color),
-      fogDensity: fog ? fog.density : 0.006,
+      fogDensity: fog ? fog.density : 0.005,
     };
   }
 

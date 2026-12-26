@@ -14,6 +14,7 @@ import type {
 } from '../types';
 import { loadAllTextures, type LoadedTextures } from './TextureLoader';
 import { SkySystem } from './SkySystem';
+import { WaterSimulation } from './WaterSimulation';
 import { SandField } from './SandField';
 import { OceanSystem } from './OceanSystem';
 import { ParticleSystem } from './ParticleSystem';
@@ -47,6 +48,7 @@ export class GameEngine {
 
   private textures!: LoadedTextures;
   private sky!: SkySystem;
+  private waterSim!: WaterSimulation;
   private sandField!: SandField;
   private ocean!: OceanSystem;
   private particles!: ParticleSystem;
@@ -120,17 +122,28 @@ export class GameEngine {
     // Load photorealistic Nano Banana PBR textures & sky panoramas
     this.textures = await loadAllTextures(this.renderer);
 
-    // Build all AAA world systems
+    // Build all AAA world & coupled physics systems
     this.sky = new SkySystem(this.scene, this.renderer, this.textures);
-    this.sandField = new SandField(this.textures);
+    this.waterSim = new WaterSimulation();
+    this.sandField = new SandField(this.textures, this.waterSim);
     this.scene.add(this.sandField.mesh);
+    this.scene.add(this.sandField.outerSkirtMesh);
 
-    this.ocean = new OceanSystem(this.scene, this.sandField);
+    this.ocean = new OceanSystem(this.scene, this.textures, this.sandField, this.waterSim);
     this.particles = new ParticleSystem(this.scene, this.textures);
     this.molds = new MoldSystem(this.scene, this.textures, this.sandField, this.particles);
     this.world = new PropsAndWildlife(this.scene, this.textures, this.sandField, this.particles);
     this.cursors = new ToolCursors(this.scene, this.textures, this.sandField);
     this.blueprints = new BlueprintSystem(this.scene, this.sandField, this.particles);
+
+    // Expose physics engine handles for automated physics & quality verification
+    (window as unknown as Record<string, unknown>).__goldenShorePhysics = {
+      sandField: this.sandField,
+      waterSim: this.waterSim,
+      molds: this.molds,
+      world: this.world,
+      ocean: this.ocean,
+    };
 
     this.cursors.setTool(this.activeTool, this.activeMold, this.activeProp);
 
@@ -164,42 +177,65 @@ export class GameEngine {
     this.loop();
   }
 
-  /** Sculpts a breathtaking organic starter sandcastle, gentle sloped moat, bridge, boat & beach treasures! */
+  /** Sculpts a breathtaking 100% modifiable starter sandcastle, real water-filled crescent moat, bridge & boat! */
   private buildWelcomeDiorama(): void {
-    // Gentle wide crescent water moat in front of the castle plateau with natural sloped sand banks!
+    // Dig a wide, smooth crescent moat in front of the royal keep plateau
     for (let i = -11; i <= 11; i++) {
       const a = (i / 11) * 1.12;
-      const mx = Math.sin(a) * 4.45;
-      const mz = -1.05 + Math.cos(a) * 4.0;
-      this.sandField.digSand(mx, mz, 1.12, 0.86, 0.55);
-      this.sandField.pourWater(mx, mz, 1.15, 0.78);
+      const mx = Math.sin(a) * 4.35;
+      const mz = -1.0 + Math.cos(a) * 3.85;
+      this.sandField.digSand(mx, mz, 1.18, 0.92, 0.56);
     }
-    // Clear extra water depth smoothly beneath the bridge & sailboat channel
-    this.sandField.digSand(0.0, 2.95, 1.15, 0.65, 0.5);
-    this.sandField.pourWater(0.0, 2.95, 1.2, 0.8);
-    this.sandField.digSand(2.05, 2.55, 1.1, 0.65, 0.5);
-    this.sandField.pourWater(2.05, 2.55, 1.2, 0.8);
+    // Deepen central bridge & sailboat basin smoothly
+    this.sandField.digSand(0.0, 2.85, 1.2, 0.72, 0.52);
+    this.sandField.digSand(2.0, 2.45, 1.15, 0.72, 0.52);
 
-    // Stamp realistic sculpted sand royal keep & flanking towers cleanly once!
+    // Relax moat banks naturally BEFORE stamping crisp hand-packed wet-sand castles!
+    this.sandField.relaxSlopes(0, 1.2, 6.8, 8);
+
+    // Stamp 100% real modifiable sandcastles directly into the 361x361 SandField!
     this.molds.triggerMoldStamp(0.0, -1.65, 'keep', 0.08, true);
     this.molds.triggerMoldStamp(-3.05, -0.75, 'tower', 0.0, true);
     this.molds.triggerMoldStamp(3.05, -0.75, 'tower', 0.0, true);
+    this.sandField.syncGeometry(true);
 
-    // Physically relax ALL moat banks & castle skirts so slopes look like real ~42° damp beach sand!
-    this.sandField.relaxSlopes(0, 0.6, 7.2, 10);
+    // Fill the carved crescent moat with REAL physical shallow-water fluid up to equilibrium level (0.28m)!
+    for (let i = -10; i <= 10; i++) {
+      const a = (i / 10) * 1.08;
+      const mx = Math.sin(a) * 4.35;
+      const mz = -1.0 + Math.cos(a) * 3.85;
+      this.waterSim.fillBasinToLevel(mx, mz, 1.25, 0.28);
+    }
+    this.waterSim.fillBasinToLevel(0.0, 2.85, 1.35, 0.28);
+    this.waterSim.fillBasinToLevel(2.0, 2.45, 1.35, 0.28);
 
-    // Starter props seated cleanly on flat beach sand, castle roofs, and deep moat water (zero ambient noon sparkles!)
+    // Warm up real fluid physics & capillary bank wetting for 35 frames so moat & surf open in calm equilibrium!
+    for (let f = 0; f < 35; f++) {
+      this.waterSim.step(
+        f * 0.016,
+        0.016,
+        this.sandField.height,
+        this.sandField.wetness,
+        this.sandField.compaction,
+        this.sandField.gridSize,
+        f < 34
+      );
+    }
+    this.sandField.markDirty(0, this.sandField.gridSize - 1, 0, this.sandField.gridSize - 1);
+    this.sandField.syncGeometry(true);
+
+    // Starter props seated right onto the real sculpted sandcastle roofs, beach & live moat water!
     this.world.placeProp('flag_red', 0.0, -1.65, 0.2, true);
     this.world.placeProp('flag_gold', -3.05, -0.75, 0.4, true);
     this.world.placeProp('flag_blue', 3.05, -0.75, -0.3, true);
-    this.world.placeProp('bridge', 0.0, 2.95, Math.PI / 2, true);
-    this.world.placeProp('boat', 2.05, 2.55, -0.55, true);
-    this.world.placeProp('starfish', -5.9, 2.6, 0.55, true);
-    this.world.placeProp('conch', 6.0, 2.4, -0.8, true);
-    this.world.placeProp('scallop', -4.7, 3.6, 0.35, true);
-    this.world.placeProp('lantern', -5.85, -1.85, 0.2, true);
-    this.world.placeProp('lantern', 5.85, -1.85, -0.2, true);
-    this.world.update(0, 1.0, 0, (x, z) => this.molds.getCrownSurfaceAt(x, z));
+    this.world.placeProp('bridge', 0.0, 2.85, Math.PI / 2, true);
+    this.world.placeProp('boat', 2.0, 2.45, -0.55, true);
+    this.world.placeProp('starfish', -5.4, 2.3, 0.55, true);
+    this.world.placeProp('conch', 5.5, 2.1, -0.8, true);
+    this.world.placeProp('scallop', -4.3, 3.3, 0.35, true);
+    this.world.placeProp('lantern', -5.3, -1.75, 0.2, true);
+    this.world.placeProp('lantern', 5.3, -1.75, -0.2, true);
+    this.world.update(0, 1.0, 0);
   }
 
   public startGame(): void {
@@ -245,7 +281,7 @@ export class GameEngine {
     this.callbacks.onTimeOfDayChange?.(tod);
   }
 
-  public setCameraPreset(preset: CameraPreset): void {
+  public setCameraPreset(preset: CameraPreset, instant = false): void {
     this.cameraPreset = preset;
     if (preset === 'play') {
       this.camAzimuthGoal = 0.0;
@@ -263,7 +299,15 @@ export class GameEngine {
       this.camDistGoal = 18.2;
       this.camTargetGoal.set(0, 0.4, -0.2);
     }
-    this.sound.playUiPop(0.95);
+    if (instant) {
+      this.camAzimuth = this.camAzimuthGoal;
+      this.camPolar = this.camPolarGoal;
+      this.camDist = this.camDistGoal;
+      this.camTarget.copy(this.camTargetGoal);
+      this.updateCameraTransform(1);
+    } else {
+      this.sound.playUiPop(0.95);
+    }
   }
 
   public cycleCameraPreset(): CameraPreset {
@@ -367,9 +411,7 @@ export class GameEngine {
     this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.ndc, this.camera);
-    const targets: THREE.Object3D[] =
-      this.activeTool === 'prop' ? [this.molds.crownGroup, this.sandField.mesh] : [this.sandField.mesh];
-    const hits = this.raycaster.intersectObjects(targets, true);
+    const hits = this.raycaster.intersectObject(this.sandField.mesh, false);
     if (hits.length > 0) {
       out.copy(hits[0].point);
       return true;
@@ -533,20 +575,44 @@ export class GameEngine {
 
     const wx = this.lastHitPoint.x;
     const wz = this.lastHitPoint.z;
-    const wy = this.sandField.getHeightAt(wx, wz);
+    const prevX = this.prevSculptPoint.x;
+    const prevZ = this.prevSculptPoint.z;
 
-    const dx = wx - this.prevSculptPoint.x;
-    const dz = wz - this.prevSculptPoint.z;
+    const dx = wx - prevX;
+    const dz = wz - prevZ;
     const moveDist = Math.hypot(dx, dz);
     const speed = moveDist / Math.max(dt, 0.016);
 
+    // Sub-step fast strokes along the drag path so rapid swipes carve silky-smooth canals (never bumpy craters!)
+    const steps = Math.max(1, Math.min(8, Math.ceil(moveDist / 0.22)));
+    const stepDt = dt / steps;
+
+    for (let s = 1; s <= steps; s++) {
+      const u = s / steps;
+      const sx = THREE.MathUtils.lerp(prevX, wx, u);
+      const sz = THREE.MathUtils.lerp(prevZ, wz, u);
+
+      if (this.activeTool === 'pour') {
+        this.sandField.pourSand(sx, sz, 1.32, 1.48, stepDt);
+      } else if (this.activeTool === 'dig') {
+        this.sandField.digSand(sx, sz, 1.08, 1.62, stepDt);
+      } else if (this.activeTool === 'water') {
+        this.sandField.pourWater(sx, sz, 1.42, stepDt);
+      } else if (this.activeTool === 'rake' && moveDist > 0.03) {
+        const inv = 1 / moveDist;
+        this.sandField.rakeSand(sx, sz, dx * inv, dz * inv, 1.12, stepDt);
+      } else if (this.activeTool === 'smooth') {
+        this.sandField.smoothSand(sx, sz, 1.5, stepDt);
+      }
+    }
+
+    const wy = this.sandField.getHeightAt(wx, wz);
+
     if (this.activeTool === 'pour') {
-      this.sandField.pourSand(wx, wz, 1.35, 1.45, dt);
       this.particles.emitSandPour(wx, wy, wz, 7);
       this.sound.modulateToolLoop(0.6 + speed * 0.2, false);
       this.checkBlueprint('pour', wx, wz);
     } else if (this.activeTool === 'dig') {
-      this.sandField.digSand(wx, wz, 1.15, 1.55, dt);
       this.particles.emitDigSplash(wx, wy, wz, moveDist > 0.03 ? 7 : 3);
       this.sound.modulateToolLoop(0.45 + speed * 0.25, false);
       this.world.checkBuriedTreasures((found, total, kind) => {
@@ -555,21 +621,13 @@ export class GameEngine {
       });
       this.checkBlueprint('dig', wx, wz);
     } else if (this.activeTool === 'water') {
-      this.sandField.pourWater(wx, wz, 1.55, dt);
       const spoutPos = this.cursors.getWaterSpoutWorldPos(this.tmpVec);
       this.particles.emitWaterStream(spoutPos.x, spoutPos.y, spoutPos.z, wx, wz, 8);
       this.sound.modulateToolLoop(0.8, this.sandField.isUnderwaterAt(wx, wz));
       this.checkBlueprint('water', wx, wz);
     } else if (this.activeTool === 'rake') {
-      if (moveDist > 0.035) {
-        const inv = 1 / moveDist;
-        this.sandField.rakeSand(wx, wz, dx * inv, dz * inv, 1.15, dt);
-        this.sound.modulateToolLoop(0.5 + speed * 0.22, false);
-      } else {
-        this.sound.modulateToolLoop(0.15, false);
-      }
+      this.sound.modulateToolLoop(moveDist > 0.03 ? 0.5 + speed * 0.22 : 0.15, false);
     } else if (this.activeTool === 'smooth') {
-      this.sandField.smoothSand(wx, wz, 1.55, dt);
       this.sound.modulateToolLoop(0.4 + speed * 0.2, false);
     }
 
@@ -589,12 +647,18 @@ export class GameEngine {
     this.camDist = THREE.MathUtils.lerp(this.camDist, this.camDistGoal, damp);
     this.camTarget.lerp(this.camTargetGoal, damp);
 
+    // Responsive portrait mobile framing: pull camera back cleanly when aspect < 1.0 so the FULL sandcastle fits!
+    const aspect = this.camera.aspect;
+    const portraitScale =
+      aspect < 1.0 ? THREE.MathUtils.lerp(1.48, 1.0, THREE.MathUtils.clamp((aspect - 0.44) / 0.56, 0, 1)) : 1.0;
+    const effDist = this.camDist * portraitScale;
+
     const sinP = Math.sin(this.camPolar);
     const cosP = Math.cos(this.camPolar);
     this.camera.position.set(
-      this.camTarget.x + this.camDist * sinP * Math.sin(this.camAzimuth),
-      this.camTarget.y + this.camDist * cosP,
-      this.camTarget.z + this.camDist * sinP * Math.cos(this.camAzimuth)
+      this.camTarget.x + effDist * sinP * Math.sin(this.camAzimuth),
+      this.camTarget.y + effDist * cosP,
+      this.camTarget.z + effDist * sinP * Math.cos(this.camAzimuth)
     );
     this.camera.lookAt(this.camTarget);
   }
@@ -626,13 +690,16 @@ export class GameEngine {
       atm.waterDeep,
       atm.fogColor,
       atm.fogDensity,
-      this.sky.biolumIntensity
+      this.sky.biolumIntensity,
+      atm.sunsetMix,
+      atm.skyTint,
+      atm.skyBrightness
     );
     this.sound.updateOceanSwash(this.ocean.swashIntensity, this.sky.currentTimeOfDay === 'twilight');
 
-    this.sandField.update(elapsed, dt, this.sky.sunDirection, this.ocean.currentSwashZ, this.sky.biolumIntensity);
+    this.sandField.update(elapsed, dt, this.sky.sunDirection, this.sky.biolumIntensity);
     this.molds.update(dt);
-    this.world.update(elapsed, dt, this.sky.lanternIntensity, (x, z) => this.molds.getCrownSurfaceAt(x, z));
+    this.world.update(elapsed, dt, this.sky.lanternIntensity);
     this.particles.update(elapsed, dt, this.sky.biolumIntensity);
     this.cursors.update(elapsed, dt);
     this.blueprints.update(elapsed);

@@ -495,3 +495,45 @@ body,
     border-radius: 22px;
   }
 }
+
+@media (max-width: 460px) {
+  /* Maintain >= 44px preschool touch targets with zero overlap on 390px iPhone portrait! */
+  .action-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 13px;
+    padding: 7px;
+  }
+
+  .hud-cluster {
+    gap: 3px;
+  }
+
+  .top-left {
+    left: max(5px, env(safe-area-inset-left));
+  }
+
+  .top-right {
+    right: max(5px, env(safe-area-inset-right));
+  }
+
+  .tool-dock {
+    gap: 6px;
+    padding: 12px 10px 8px;
+    border-radius: 22px;
+    overflow: visible;
+  }
+
+  .tool-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 14px;
+    padding: 5px;
+    border-width: 2.5px;
+  }
+
+  .tool-btn.active {
+    transform: translateY(-5px) scale(1.06);
+    box-shadow: 0 8px 16px rgba(15, 38, 66, 0.22), 0 0 0 3px color-mix(in srgb, var(--tool-accent, #f59e0b) 28%, transparent);
+  }
+}

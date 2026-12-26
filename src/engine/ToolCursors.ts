@@ -22,9 +22,12 @@ export class ToolCursors {
 
   private readonly groundRingMesh: THREE.Mesh;
   private readonly groundRingMat: THREE.MeshBasicMaterial;
+  private readonly waterStreamMesh: THREE.Mesh;
+  private readonly waterStreamUniforms = { uTime: { value: 0 } };
+  private readonly tmpSpoutPos = new THREE.Vector3();
   private ringInnerR = 0.88;
   private ringOuterR = 0.98;
-  private readonly ringSegs = 56;
+  private readonly ringSegs = 84;
 
   private currentTool: ToolId = 'pour';
   private active = false;
@@ -75,17 +78,21 @@ export class ToolCursors {
       metalness: 0.0,
     });
 
-    // Terrain-conforming world-space ribbon ring (NEVER clips cliffs or floats over water!)
+    // Terrain-conforming world-space ribbon ring with proper depthTest (NEVER draws over 3D tools or lanterns!)
     const ringGeo = this.createConformableRingGeometry(this.ringSegs);
     this.groundRingMat = new THREE.MeshBasicMaterial({
       color: '#fff4d2',
       transparent: true,
-      opacity: 0.68,
+      opacity: 0.66,
       side: THREE.DoubleSide,
       depthWrite: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     });
     this.groundRingMesh = new THREE.Mesh(ringGeo, this.groundRingMat);
-    this.groundRingMesh.renderOrder = 5;
+    this.groundRingMesh.renderOrder = 4;
     this.groundRingMesh.frustumCulled = false;
     scene.add(this.groundRingMesh);
     this.groundRingMesh.visible = false;
@@ -111,6 +118,41 @@ export class ToolCursors {
     // 5. Unified beveled hardwood sand-smoothing float (Smooth tool)
     this.floatPivot = this.buildSmoothingFloat(hardwoodMat, brassMat);
     this.root.add(this.floatPivot);
+
+    // 6. Continuous translucent shimmering 3D parabolic water stream from watering can spout!
+    const streamGeo = new THREE.PlaneGeometry(1, 1, 1, 16);
+    const streamMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: this.waterStreamUniforms,
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        varying vec2 vUv;
+        void main() {
+          // Bright glistening multi-thread water stream pouring from the brass rose sprinkler!
+          float edge = sin(vUv.x * 3.14159265);
+          float streams = 0.58 + 0.42 * sin(vUv.x * 34.0 + sin(vUv.y * 10.0 - uTime * 18.0) * 0.9);
+          float droplets = 0.72 + 0.28 * sin(vUv.y * 28.0 - uTime * 24.0 + vUv.x * 7.0);
+          float core = pow(max(0.0, edge), 0.55);
+          float alpha = core * streams * droplets * smoothstep(0.0, 0.06, vUv.y) * smoothstep(1.0, 0.86, vUv.y) * 0.92;
+          vec3 col = mix(vec3(0.45, 0.88, 0.98), vec3(0.98, 1.0, 1.0), pow(streams * droplets, 0.8));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+    this.waterStreamMesh = new THREE.Mesh(streamGeo, streamMat);
+    this.waterStreamMesh.frustumCulled = false;
+    this.waterStreamMesh.renderOrder = 8;
+    this.waterStreamMesh.visible = false;
+    scene.add(this.waterStreamMesh);
   }
 
   private createConformableRingGeometry(segs: number): THREE.BufferGeometry {
@@ -135,6 +177,15 @@ export class ToolCursors {
     const rIn = this.ringInnerR * pulse;
     const rOut = this.ringOuterR * pulse;
 
+    const sampleY = (x: number, z: number) => {
+      const hC = Math.max(this.sandField.getHeightAt(x, z), this.sandField.getWaterSurfaceAt(x, z));
+      const h1 = Math.max(this.sandField.getHeightAt(x + 0.08, z), this.sandField.getWaterSurfaceAt(x + 0.08, z));
+      const h2 = Math.max(this.sandField.getHeightAt(x - 0.08, z), this.sandField.getWaterSurfaceAt(x - 0.08, z));
+      const h3 = Math.max(this.sandField.getHeightAt(x, z + 0.08), this.sandField.getWaterSurfaceAt(x, z + 0.08));
+      const h4 = Math.max(this.sandField.getHeightAt(x, z - 0.08), this.sandField.getWaterSurfaceAt(x, z - 0.08));
+      return Math.max(hC, (hC + h1 + h2 + h3 + h4) * 0.2) + 0.065;
+    };
+
     for (let i = 0; i <= this.ringSegs; i++) {
       const ang = (i / this.ringSegs) * Math.PI * 2;
       const ca = Math.cos(ang);
@@ -142,11 +193,11 @@ export class ToolCursors {
 
       const ix = wx + ca * rIn;
       const iz = wz + sa * rIn;
-      const iy = Math.max(this.sandField.getHeightAt(ix, iz), this.sandField.getWaterSurfaceAt(ix, iz)) + 0.075;
+      const iy = sampleY(ix, iz);
 
       const ox = wx + ca * rOut;
       const oz = wz + sa * rOut;
-      const oy = Math.max(this.sandField.getHeightAt(ox, oz), this.sandField.getWaterSurfaceAt(ox, oz)) + 0.075;
+      const oy = sampleY(ox, oz);
 
       const base = i * 6;
       arr[base] = ix;
@@ -676,9 +727,10 @@ export class ToolCursors {
     grip.castShadow = true;
     fl.add(grip);
 
-    fl.scale.setScalar(0.88);
-    fl.rotation.set(0.12, -0.35, 0.08);
-    fl.position.set(0, 0.2, 0);
+    // Broadside 3/4 isometric angle & generous scale so beveled plate, brass bolts & arched bridge handle read unmistakably!
+    fl.scale.setScalar(1.16);
+    fl.rotation.set(0.24, 0.58, 0.12);
+    fl.position.set(0, 0.24, 0);
     outerPivot.add(fl);
     return outerPivot;
   }
@@ -715,10 +767,25 @@ export class ToolCursors {
     this.groundRingMesh.visible = true;
     this.worldX = wx;
     this.worldZ = wz;
-    // Slight extra lift on steeper slopes so tool blades/tines never clip into wet sand banks
+
+    // Sample a 5-point footprint across sand AND live water surface so the watering can & tools
+    // NEVER clip underwater or slice into steep sandcastle walls!
+    let clearanceY = Math.max(wy, this.sandField.getWaterSurfaceAt(wx, wz));
+    const sampleR = this.currentTool === 'water' ? 0.65 : 0.42;
+    for (const [ox, oz] of [
+      [sampleR, 0],
+      [-sampleR, 0],
+      [0, sampleR],
+      [0, -sampleR],
+    ]) {
+      const sh = this.sandField.getHeightAt(wx + ox, wz + oz);
+      const wh = this.sandField.getWaterSurfaceAt(wx + ox, wz + oz);
+      clearanceY = Math.max(clearanceY, sh, wh);
+    }
     const n = this.sandField.getNormalAt(wx, wz);
-    const slopeLift = (1.0 - Math.max(0.4, n.y)) * 0.45;
-    this.root.position.set(wx, wy + slopeLift, wz);
+    const slopeLift = (1.0 - Math.max(0.35, n.y)) * 0.48;
+    const toolClearance = this.currentTool === 'water' ? 0.28 : 0.06;
+    this.root.position.set(wx, clearanceY + slopeLift + toolClearance, wz);
     this.active = isActive;
 
     if (this.currentTool === 'rake' || this.currentTool === 'mold' || this.currentTool === 'smooth') {
@@ -732,6 +799,7 @@ export class ToolCursors {
   public hide(): void {
     this.root.visible = false;
     this.groundRingMesh.visible = false;
+    this.waterStreamMesh.visible = false;
     this.active = false;
   }
 
@@ -763,5 +831,36 @@ export class ToolCursors {
 
     const pulse = 1 + Math.sin(elapsed * 4.6) * 0.035;
     this.updateConformingRing(this.worldX, this.worldZ, pulse);
+
+    // Update live 3D parabolic water stream arc whenever actively pouring with the watering can!
+    this.waterStreamUniforms.uTime.value = elapsed;
+    if (this.currentTool === 'water' && this.active && this.tiltAmount > 0.25) {
+      this.waterStreamMesh.visible = true;
+      this.root.updateMatrixWorld(true);
+      this.waterSpoutTip.getWorldPosition(this.tmpSpoutPos);
+      const sx = this.tmpSpoutPos.x;
+      const sy = this.tmpSpoutPos.y;
+      const sz = this.tmpSpoutPos.z;
+      const tx = this.worldX;
+      const tz = this.worldZ;
+      const ty = Math.max(this.sandField.getHeightAt(tx, tz), this.sandField.getWaterSurfaceAt(tx, tz)) + 0.02;
+
+      const posAttr = this.waterStreamMesh.geometry.attributes.position as THREE.BufferAttribute;
+      const segs = 16;
+      for (let i = 0; i <= segs; i++) {
+        const u = i / segs; // 0 = spout, 1 = ground/water impact
+        const px = THREE.MathUtils.lerp(sx, tx, u);
+        const pz = THREE.MathUtils.lerp(sz, tz, u);
+        // Natural parabolic gravity arc
+        const py = THREE.MathUtils.lerp(sy, ty, u * u) + Math.sin(u * Math.PI) * 0.09;
+        const halfW = THREE.MathUtils.lerp(0.095, 0.29, u);
+        const idx = i * 2;
+        posAttr.setXYZ(idx, px - halfW * 0.7, py, pz + halfW * 0.7);
+        posAttr.setXYZ(idx + 1, px + halfW * 0.7, py, pz - halfW * 0.7);
+      }
+      posAttr.needsUpdate = true;
+    } else {
+      this.waterStreamMesh.visible = false;
+    }
   }
 }

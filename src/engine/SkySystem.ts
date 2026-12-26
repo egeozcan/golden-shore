@@ -34,19 +34,19 @@ const PRESETS: Record<TimeOfDay, SkyPreset> = {
     skyBrightness: 1.02,
     zenithColor: new THREE.Color('#4a95d6'),
     horizonColor: new THREE.Color('#f6e2cb'),
-    waterShallow: new THREE.Color('#2d8b8c'),
-    waterDeep: new THREE.Color('#0c4866'),
+    waterShallow: new THREE.Color('#34c4ba'),
+    waterDeep: new THREE.Color('#0f6b88'),
     sunLightColor: new THREE.Color('#ffeed4'),
-    sunIntensity: 2.35,
+    sunIntensity: 2.2,
     hemiSkyColor: new THREE.Color('#a8d6f5'),
     hemiGroundColor: new THREE.Color('#c99f6c'),
-    hemiIntensity: 0.72,
+    hemiIntensity: 0.70,
     fogColor: new THREE.Color('#e8decb'),
     fogDensity: 0.0058,
     starIntensity: 0.0,
     biolumIntensity: 0.0,
     lanternIntensity: 0.0,
-    exposure: 1.0,
+    exposure: 0.99,
   },
   noon: {
     sunElevationDeg: 46,
@@ -56,19 +56,19 @@ const PRESETS: Record<TimeOfDay, SkyPreset> = {
     skyBrightness: 1.05,
     zenithColor: new THREE.Color('#2d7ec8'),
     horizonColor: new THREE.Color('#d4e7f0'),
-    waterShallow: new THREE.Color('#218084'),
-    waterDeep: new THREE.Color('#094261'),
-    sunLightColor: new THREE.Color('#fff9ed'),
-    sunIntensity: 2.65,
+    waterShallow: new THREE.Color('#32c6be'),
+    waterDeep: new THREE.Color('#0e6e8e'),
+    sunLightColor: new THREE.Color('#fff7e8'),
+    sunIntensity: 2.22,
     hemiSkyColor: new THREE.Color('#a6d4f2'),
-    hemiGroundColor: new THREE.Color('#c79f6b'),
-    hemiIntensity: 0.74,
+    hemiGroundColor: new THREE.Color('#c29864'),
+    hemiIntensity: 0.68,
     fogColor: new THREE.Color('#cfe1ea'),
     fogDensity: 0.0046,
     starIntensity: 0.0,
     biolumIntensity: 0.0,
     lanternIntensity: 0.0,
-    exposure: 1.0,
+    exposure: 0.98,
   },
   sunset: {
     sunElevationDeg: 14,
@@ -76,21 +76,22 @@ const PRESETS: Record<TimeOfDay, SkyPreset> = {
     sunsetMix: 1.0,
     skyTint: new THREE.Color('#ffdfb8'),
     skyBrightness: 1.08,
-    zenithColor: new THREE.Color('#d6563c'),
+    zenithColor: new THREE.Color('#c44d38'),
     horizonColor: new THREE.Color('#ff9d38'),
-    waterShallow: new THREE.Color('#b85928'),
-    waterDeep: new THREE.Color('#472242'),
-    sunLightColor: new THREE.Color('#ffaa4a'),
-    sunIntensity: 2.55,
-    hemiSkyColor: new THREE.Color('#f4a678'),
-    hemiGroundColor: new THREE.Color('#805336'),
-    hemiIntensity: 0.72,
-    fogColor: new THREE.Color('#e69c68'),
-    fogDensity: 0.0064,
+    // Deep cool coastal marine indigo-teal depths contrasting with molten golden-amber sky Fresnel reflections!
+    waterShallow: new THREE.Color('#1b5268'),
+    waterDeep: new THREE.Color('#091e3a'),
+    sunLightColor: new THREE.Color('#ffab4e'),
+    sunIntensity: 2.38,
+    hemiSkyColor: new THREE.Color('#f0a274'),
+    hemiGroundColor: new THREE.Color('#784e34'),
+    hemiIntensity: 0.68,
+    fogColor: new THREE.Color('#e29a68'),
+    fogDensity: 0.0062,
     starIntensity: 0.1,
-    biolumIntensity: 0.05,
-    lanternIntensity: 1.25,
-    exposure: 1.05,
+    biolumIntensity: 0.04,
+    lanternIntensity: 1.3,
+    exposure: 1.02,
   },
   twilight: {
     sunElevationDeg: 28,
@@ -399,6 +400,9 @@ export class SkySystem {
     waterDeep: THREE.Color;
     fogColor: THREE.Color;
     fogDensity: number;
+    sunsetMix: number;
+    skyTint: THREE.Color;
+    skyBrightness: number;
   } {
     const fog = this.scene.fog instanceof THREE.FogExp2 ? this.scene.fog : null;
     return {
@@ -408,6 +412,9 @@ export class SkySystem {
       waterDeep: this.uniforms.uWaterDeep.value as THREE.Color,
       fogColor: fog ? fog.color : (this.uniforms.uHorizonColor.value as THREE.Color),
       fogDensity: fog ? fog.density : 0.005,
+      sunsetMix: this.uniforms.uSunsetMix.value as number,
+      skyTint: this.uniforms.uSkyTint.value as THREE.Color,
+      skyBrightness: this.uniforms.uSkyBrightness.value as number,
     };
   }
 

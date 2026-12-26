@@ -28,6 +28,17 @@ interface BuriedTreasure {
   mesh: THREE.Group;
 }
 
+interface DynamicPebble {
+  x: number;
+  z: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  rx: number;
+  ry: number;
+  rz: number;
+}
+
 interface FlagClothUniform {
   uTime: { value: number };
 }
@@ -58,6 +69,9 @@ export class PropsAndWildlife {
 
   private readonly grassMesh: THREE.InstancedMesh;
   private readonly grassUniform = { uTime: { value: 0 } };
+  private pebbleMesh!: THREE.InstancedMesh;
+  private readonly pebbles: DynamicPebble[] = [];
+  private readonly pebbleDummy = new THREE.Object3D();
 
   private readonly crabs: HermitCrab[] = [];
   private readonly seagullGroup: THREE.Group;
@@ -78,22 +92,21 @@ export class PropsAndWildlife {
     this.sandField = sandField;
     this.particles = particles;
 
-    // AAA Unreal-style Triplanar Sandstone/Granite Coastal Rock Material:
-    // - World-space triplanar mapping (zero UV seams)
-    // - Warm beach sand naturally dusted on upward-facing rock ledges!
-    // - Dark glossy wet tidal band near sea level!
+    // AAA Triplanar Warm Mediterranean Limestone/Sandstone Material:
+    // - World-space triplanar albedo + triplanar normal (NO stretched icosahedron UV salt-and-pepper static!)
+    // - Warm golden-ochre stratified sandstone harmonizing seamlessly with the beach!
+    // - Sunlit beach sand dusted on upward ledges & glossy dark tidal waterline!
     this.rockMat = new THREE.MeshStandardMaterial({
       map: textures.rockGranite.albedo,
-      normalMap: textures.rockGranite.normal,
-      normalScale: new THREE.Vector2(1.4, 1.4),
       roughnessMap: textures.rockGranite.roughness,
-      color: new THREE.Color('#c9b59d'),
-      roughness: 0.88,
-      metalness: 0.02,
-      envMapIntensity: 0.72,
+      color: new THREE.Color('#dec5a3'),
+      roughness: 0.90,
+      metalness: 0.01,
+      envMapIntensity: 0.65,
     });
     this.rockMat.onBeforeCompile = (shader) => {
       shader.uniforms.uSandDry = { value: textures.sandDry.albedo };
+      shader.uniforms.uRockNorm = { value: textures.rockGranite.normal };
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vRockWP;\nvarying vec3 vRockWN;')
         .replace(
@@ -105,32 +118,63 @@ export class PropsAndWildlife {
           `
         );
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform sampler2D uSandDry;\nvarying vec3 vRockWP;\nvarying vec3 vRockWN;')
+        .replace(
+          '#include <common>',
+          '#include <common>\nuniform sampler2D uSandDry;\nuniform sampler2D uRockNorm;\nvarying vec3 vRockWP;\nvarying vec3 vRockWN;'
+        )
         .replace(
           '#include <map_fragment>',
           /* glsl */ `
           vec3 rn = normalize(vRockWN);
-          vec3 rb = pow(abs(rn), vec3(4.0));
+          vec3 rb = pow(abs(rn), vec3(4.5));
           rb /= max(0.0001, rb.x + rb.y + rb.z);
-          float sc = 0.28;
+          float sc = 0.19;
           vec3 rCol = texture2D(map, vRockWP.zy * sc).rgb * rb.x
                     + texture2D(map, vRockWP.xz * sc).rgb * rb.y
                     + texture2D(map, vRockWP.xy * sc).rgb * rb.z;
-          // Stratified warm Mediterranean limestone/sandstone bands (never chalky grey stucco!)
-          float band = sin(vRockWP.y * 4.8 + sin(vRockWP.x * 0.7 + vRockWP.z * 0.6) * 1.4) * 0.08;
-          float crevice = smoothstep(0.15, 0.85, abs(sin(vRockWP.y * 2.9 + vRockWP.x * 0.5)));
-          rCol *= (vec3(0.76, 0.69, 0.58) + band) * mix(0.84, 1.04, crevice);
+          // Soften harsh grey granite contrast into warm golden-ochre Mediterranean limestone/sandstone!
+          float luma = dot(rCol, vec3(0.299, 0.587, 0.114));
+          vec3 warmStone = mix(vec3(0.68, 0.57, 0.43), vec3(0.92, 0.82, 0.65), smoothstep(0.18, 0.82, luma));
+          rCol = mix(rCol * vec3(0.92, 0.82, 0.66), warmStone, 0.58);
+
+          // Rich horizontal stratified sedimentary sandstone ledges!
+          float strataPhase = vRockWP.y * 5.4 + sin(vRockWP.x * 0.55 + vRockWP.z * 0.48) * 1.1;
+          float band = sin(strataPhase) * 0.08 + sin(strataPhase * 2.3) * 0.035;
+          float crevice = smoothstep(0.06, 0.55, abs(sin(strataPhase * 0.65)));
+          rCol *= (vec3(1.0, 0.96, 0.90) + band) * mix(0.76, 1.04, crevice);
 
           // Warm golden beach sand dusted onto upward-facing rock ledges!
-          vec3 sandDust = texture2D(uSandDry, vRockWP.xz * 0.82).rgb * vec3(0.96, 0.85, 0.67);
-          float dustMask = smoothstep(0.58, 0.88, rn.y) * smoothstep(0.3, 1.4, vRockWP.y);
-          rCol = mix(rCol, sandDust, dustMask * 0.65);
+          vec3 sandDust = texture2D(uSandDry, vRockWP.xz * 0.92).rgb * vec3(0.86, 0.74, 0.56);
+          float dustMask = smoothstep(0.54, 0.84, rn.y) * smoothstep(0.25, 1.4, vRockWP.y);
+          rCol = mix(rCol, sandDust, dustMask * 0.72);
 
           // Dark wet coastal tideline near water level!
           float tideWet = smoothstep(0.55, -0.05, vRockWP.y);
-          rCol *= mix(1.0, 0.56, tideWet);
+          rCol *= mix(1.0, 0.54, tideWet);
 
           diffuseColor.rgb = rCol;
+          `
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          /* glsl */ `
+          // Clean world-space triplanar rock bump (ZERO UV stretching or salt-and-pepper static!)
+          vec3 rnW = normalize(vRockWN);
+          vec3 rbN = pow(abs(rnW), vec3(4.5));
+          rbN /= max(0.0001, rbN.x + rbN.y + rbN.z);
+          float scN = 0.21;
+          vec3 nx = texture2D(uRockNorm, vRockWP.zy * scN).xyz * 2.0 - 1.0;
+          vec3 ny = texture2D(uRockNorm, vRockWP.xz * scN).xyz * 2.0 - 1.0;
+          vec3 nz = texture2D(uRockNorm, vRockWP.xy * scN).xyz * 2.0 - 1.0;
+          vec3 mapN = normalize(nx * rbN.x + ny * rbN.y + nz * rbN.z);
+          mapN.xy *= 0.62;
+          // Subtle horizontal sandstone strata normal bevel
+          float stGrad = cos(vRockWP.y * 5.4 + sin(vRockWP.x * 0.55 + vRockWP.z * 0.48) * 1.1);
+          vec3 refA = abs(rnW.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+          vec3 tR = normalize(cross(rnW, refA));
+          vec3 bR = normalize(cross(rnW, tR));
+          vec3 pertR = normalize(tR * mapN.x + bR * mapN.y + rnW * max(0.25, mapN.z) + vec3(0.0, stGrad * 0.14, 0.0));
+          normal = normalize((viewMatrix * vec4(pertR, 0.0)).xyz);
           `
         )
         .replace(
@@ -138,7 +182,7 @@ export class PropsAndWildlife {
           /* glsl */ `
           float roughnessFactor = roughness;
           float tideWetR = smoothstep(0.55, -0.05, vRockWP.y);
-          roughnessFactor = mix(0.88, 0.20, tideWetR);
+          roughnessFactor = mix(0.88, 0.22, tideWetR);
           `
         );
     };
@@ -194,61 +238,61 @@ export class PropsAndWildlife {
     this.spawnBuriedTreasures();
   }
 
-  /** Sculpted stratified coastal sandstone/granite cove outcrops */
+  /** Sculpted stratified coastal sandstone/granite cove outcrops tightly framing the 20m x 20m beach */
   private buildCoastalCoveRocks(): void {
     const rockSpecs = [
-      { x: -12.6, z: -9.6, sx: 4.5, sy: 2.9, sz: 3.8, ry: 0.5 },
-      { x: -13.2, z: -4.2, sx: 3.8, sy: 2.2, sz: 3.9, ry: 1.2 },
-      { x: -12.9, z: 1.5, sx: 3.5, sy: 1.65, sz: 3.3, ry: 2.1 },
-      { x: -12.3, z: 6.4, sx: 3.2, sy: 1.15, sz: 3.0, ry: 0.8 },
-      { x: -15.0, z: 10.6, sx: 4.8, sy: 1.7, sz: 4.4, ry: 1.7 },
-      { x: 12.8, z: -9.4, sx: 4.6, sy: 3.1, sz: 4.0, ry: 2.5 },
-      { x: 13.3, z: -3.6, sx: 3.9, sy: 2.1, sz: 3.6, ry: 0.9 },
-      { x: 12.8, z: 2.2, sx: 3.3, sy: 1.6, sz: 3.2, ry: 1.4 },
-      { x: 12.5, z: 6.9, sx: 3.2, sy: 1.1, sz: 2.9, ry: 2.8 },
-      { x: 15.4, z: 11.4, sx: 4.9, sy: 1.65, sz: 4.6, ry: 0.3 },
-      // Rear sandy cove ridge boulders (closing the horizon gaps cleanly!)
-      { x: -10.5, z: -12.0, sx: 4.5, sy: 2.8, sz: 3.4, ry: 0.9 },
-      { x: -6.2, z: -12.6, sx: 4.6, sy: 2.5, sz: 3.3, ry: 0.4 },
-      { x: -1.4, z: -13.0, sx: 5.2, sy: 2.7, sz: 3.4, ry: 1.1 },
-      { x: 3.8, z: -12.8, sx: 4.8, sy: 2.6, sz: 3.4, ry: 2.2 },
-      { x: 8.6, z: -11.9, sx: 4.6, sy: 2.8, sz: 3.3, ry: 0.7 },
-      { x: -9.6, z: 5.3, sx: 1.2, sy: 0.52, sz: 1.0, ry: 1.6 },
-      { x: 9.8, z: 4.9, sx: 1.3, sy: 0.58, sz: 1.08, ry: 0.4 },
-      { x: -8.9, z: -8.6, sx: 1.45, sy: 0.72, sz: 1.2, ry: 2.3 },
-      { x: 8.7, z: -8.2, sx: 1.55, sy: 0.78, sz: 1.3, ry: 0.9 },
+      { x: -11.0, z: -8.6, sx: 4.2, sy: 2.7, sz: 3.6, ry: 0.5 },
+      { x: -11.4, z: -3.6, sx: 3.6, sy: 2.1, sz: 3.7, ry: 1.2 },
+      { x: -11.2, z: 1.4, sx: 3.3, sy: 1.6, sz: 3.2, ry: 2.1 },
+      { x: -10.8, z: 5.8, sx: 3.1, sy: 1.15, sz: 2.9, ry: 0.8 },
+      { x: -13.2, z: 9.8, sx: 4.6, sy: 1.65, sz: 4.2, ry: 1.7 },
+      { x: 11.2, z: -8.4, sx: 4.3, sy: 2.9, sz: 3.8, ry: 2.5 },
+      { x: 11.5, z: -3.2, sx: 3.7, sy: 2.0, sz: 3.5, ry: 0.9 },
+      { x: 11.2, z: 1.8, sx: 3.2, sy: 1.55, sz: 3.1, ry: 1.4 },
+      { x: 10.9, z: 6.2, sx: 3.1, sy: 1.1, sz: 2.9, ry: 2.8 },
+      { x: 13.5, z: 10.2, sx: 4.8, sy: 1.6, sz: 4.4, ry: 0.3 },
+      // Rear sandy cove ridge boulders (closing horizon gaps cleanly around z = -10.5m!)
+      { x: -9.2, z: -10.4, sx: 4.2, sy: 2.6, sz: 3.2, ry: 0.9 },
+      { x: -5.4, z: -10.8, sx: 4.4, sy: 2.4, sz: 3.2, ry: 0.4 },
+      { x: -1.2, z: -11.2, sx: 4.8, sy: 2.6, sz: 3.3, ry: 1.1 },
+      { x: 3.4, z: -11.0, sx: 4.6, sy: 2.5, sz: 3.3, ry: 2.2 },
+      { x: 7.8, z: -10.3, sx: 4.4, sy: 2.6, sz: 3.2, ry: 0.7 },
+      { x: -8.6, z: 4.8, sx: 1.15, sy: 0.5, sz: 0.98, ry: 1.6 },
+      { x: 8.8, z: 4.5, sx: 1.25, sy: 0.54, sz: 1.04, ry: 0.4 },
+      { x: -7.9, z: -7.6, sx: 1.35, sy: 0.68, sz: 1.15, ry: 2.3 },
+      { x: 7.8, z: -7.3, sx: 1.45, sy: 0.72, sz: 1.25, ry: 0.9 },
     ];
 
     rockSpecs.forEach((spec, idx) => {
       const geo = new THREE.IcosahedronGeometry(1.0, 4);
       const pos = geo.attributes.position as THREE.BufferAttribute;
       const v = new THREE.Vector3();
-      // Deterministic angular cleavage planes for fractured stratified coastal cliff boulders!
+      // Deterministic craggy angular fracture planes + stepped coastal sandstone strata!
       const planes = [
-        new THREE.Vector3(Math.cos(idx * 1.3), 0.45, Math.sin(idx * 1.3)).normalize(),
-        new THREE.Vector3(-Math.sin(idx * 2.1), 0.72, Math.cos(idx * 2.1)).normalize(),
-        new THREE.Vector3(Math.cos(idx * 0.7 + 2.0), 0.25, Math.sin(idx * 0.7 + 2.0)).normalize(),
+        new THREE.Vector3(Math.cos(idx * 1.3), 0.38, Math.sin(idx * 1.3)).normalize(),
+        new THREE.Vector3(-Math.sin(idx * 2.1), 0.68, Math.cos(idx * 2.1)).normalize(),
+        new THREE.Vector3(Math.cos(idx * 0.7 + 2.0), 0.18, Math.sin(idx * 0.7 + 2.0)).normalize(),
+        new THREE.Vector3(-Math.cos(idx * 1.8), 0.82, -Math.sin(idx * 1.8)).normalize(),
       ];
       for (let i = 0; i < pos.count; i++) {
         v.fromBufferAttribute(pos, i);
-        // Planar rock chiseling + stratified horizontal ledges
         let chisel = 1.0;
         for (const pl of planes) {
           const d = v.dot(pl);
-          if (d > 0.62) chisel -= (d - 0.62) * 0.48;
+          if (d > 0.52) chisel -= (d - 0.52) * 0.68;
         }
-        const n1 = Math.sin(v.x * 2.6 + idx * 1.7) * Math.cos(v.y * 2.4 - idx) * Math.sin(v.z * 2.9 + idx * 0.8);
-        const shelf = Math.sin(v.y * 6.8 + n1 * 1.4) * 0.055;
-        v.multiplyScalar(chisel + n1 * 0.14 + shelf);
-        if (v.y < -0.2) v.y *= 0.58;
+        const n1 = Math.sin(v.x * 3.1 + idx * 1.7) * Math.cos(v.y * 2.8 - idx) * Math.sin(v.z * 3.3 + idx * 0.8);
+        const shelf = Math.sin(v.y * 8.4 + n1 * 1.8) * 0.085;
+        v.multiplyScalar(chisel + n1 * 0.18 + shelf);
+        if (v.y < -0.2) v.y *= 0.55;
         pos.setXYZ(i, v.x, v.y, v.z);
       }
       geo.computeVertexNormals();
 
       const mesh = new THREE.Mesh(geo, this.rockMat);
       const sandY = this.sandField.getHeightAt(
-        THREE.MathUtils.clamp(spec.x, -11.5, 11.5),
-        THREE.MathUtils.clamp(spec.z, -11.5, 11.5)
+        THREE.MathUtils.clamp(spec.x, -9.6, 9.6),
+        THREE.MathUtils.clamp(spec.z, -9.6, 9.6)
       );
       mesh.position.set(spec.x, sandY + spec.sy * 0.2 - 0.36, spec.z);
       mesh.scale.set(spec.sx, spec.sy, spec.sz);
@@ -286,21 +330,27 @@ export class PropsAndWildlife {
       let wx: number;
       let wz: number;
       if (placed < 44) {
-        wx = (Math.random() - 0.5) * 18.5;
-        wz = 3.6 + Math.random() * 1.65 - 0.015 * wx * wx;
+        wx = (Math.random() - 0.5) * 15.5;
+        wz = 3.2 + Math.random() * 1.45 - 0.017 * wx * wx;
       } else {
         const side = placed % 2 === 0 ? -1 : 1;
-        wx = side * (7.6 + Math.random() * 2.9);
-        wz = -8.2 + Math.random() * 11.5;
+        wx = side * (6.8 + Math.random() * 2.2);
+        wz = -7.4 + Math.random() * 10.2;
       }
       const wy = this.sandField.getHeightAt(wx, wz);
       // Keep strictly inland above active surf foam!
       if (wy < 0.22) continue;
       const s = 0.52 + Math.random() * 0.95;
-      // Sink ~35% into sand so pebbles look naturally nestled, never floating jellybeans!
+      const rx = (Math.random() - 0.5) * 0.2;
+      const ry = Math.random() * Math.PI * 2;
+      const rz = (Math.random() - 0.5) * 0.2;
+      const sx = s * (0.85 + Math.random() * 0.35);
+      const sy = s;
+      const sz = s * (0.8 + Math.random() * 0.35);
+      this.pebbles.push({ x: wx, z: wz, sx, sy, sz, rx, ry, rz });
       dummy.position.set(wx, wy - 0.012, wz);
-      dummy.rotation.set((Math.random() - 0.5) * 0.2, Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.2);
-      dummy.scale.set(s * (0.85 + Math.random() * 0.35), s, s * (0.8 + Math.random() * 0.35));
+      dummy.rotation.set(rx, ry, rz);
+      dummy.scale.set(sx, sy, sz);
       dummy.updateMatrix();
       mesh.setMatrixAt(placed, dummy.matrix);
       mesh.setColorAt(placed, palette[placed % palette.length]);
@@ -311,6 +361,7 @@ export class PropsAndWildlife {
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
+    this.pebbleMesh = mesh;
     this.scene.add(mesh);
   }
 
@@ -371,9 +422,9 @@ export class PropsAndWildlife {
     const mesh = new THREE.InstancedMesh(bladeGeo, grassMat, count);
     const dummy = new THREE.Object3D();
     const clumpCenters = [
-      [-9.4, -9.0], [-7.2, -10.2], [-4.5, -10.8], [-1.5, -11.0], [1.9, -10.9],
-      [5.2, -10.4], [8.4, -9.3], [-10.4, -6.2], [10.4, -6.0], [-10.1, -2.5], [10.2, -2.2],
-      [-8.5, -7.8], [8.3, -7.5], [-3.2, -9.8], [3.6, -9.9], [-6.0, -9.5], [6.2, -9.5],
+      [-8.2, -7.8], [-6.2, -8.8], [-3.8, -9.2], [-1.2, -9.4], [1.6, -9.3],
+      [4.5, -8.9], [7.4, -8.0], [-9.0, -5.4], [9.0, -5.2], [-8.8, -2.1], [8.9, -1.9],
+      [-7.4, -6.8], [7.2, -6.6], [-2.8, -8.5], [3.1, -8.6], [-5.2, -8.2], [5.4, -8.2],
     ];
 
     for (let i = 0; i < count; i++) {
@@ -426,28 +477,29 @@ export class PropsAndWildlife {
 
     const log1 = makeDriftBranch(
       [
-        new THREE.Vector3(-9.8, 0.9, -7.2),
-        new THREE.Vector3(-8.8, 0.84, -6.9),
-        new THREE.Vector3(-7.7, 0.78, -7.15),
-        new THREE.Vector3(-6.8, 0.82, -6.65),
+        new THREE.Vector3(-8.5, 0.86, -6.4),
+        new THREE.Vector3(-7.6, 0.82, -6.1),
+        new THREE.Vector3(-6.6, 0.78, -6.35),
+        new THREE.Vector3(-5.8, 0.80, -5.9),
       ],
-      0.16
+      0.15
     );
     const log2 = makeDriftBranch(
       [
-        new THREE.Vector3(7.4, 0.78, -6.2),
-        new THREE.Vector3(8.5, 0.84, -5.6),
-        new THREE.Vector3(9.5, 0.92, -5.85),
-        new THREE.Vector3(10.3, 1.02, -5.2),
+        new THREE.Vector3(6.2, 0.78, -5.6),
+        new THREE.Vector3(7.2, 0.83, -5.1),
+        new THREE.Vector3(8.1, 0.90, -5.3),
+        new THREE.Vector3(8.9, 0.98, -4.7),
       ],
       0.14
     );
     this.scene.add(log1, log2);
 
+    // Place cove lanterns on open sand well clear of every surrounding coastal boulder!
     const lanternSpots = [
-      { x: -8.9, z: -2.4 },
-      { x: 8.9, z: -2.6 },
-      { x: 0.4, z: -9.4 },
+      { x: -7.1, z: -2.4 },
+      { x: 6.6, z: -2.5 },
+      { x: 0.4, z: -7.6 },
     ];
     for (const sp of lanternSpots) {
       const { group, light, flameMat } = this.createLanternMesh(true);
@@ -533,8 +585,8 @@ export class PropsAndWildlife {
     finial.position.y = 2.91;
     g.add(finial);
 
-    const ux = -7.6;
-    const uz = -6.2;
+    const ux = -6.8;
+    const uz = -5.6;
     g.position.set(ux, this.sandField.getHeightAt(ux, uz) - 0.12, uz);
     g.rotation.set(0.14, 0.4, -0.18);
     this.scene.add(g);
@@ -609,9 +661,10 @@ export class PropsAndWildlife {
 
   /** Realistic sculpted beach hermit crabs using true parametric spiral shells! */
   private spawnHermitCrabs(): void {
+    // Spawn on clean open sand well separated from starfish & shells!
     const startPositions = [
-      { x: -5.4, z: 3.1 },
-      { x: 5.5, z: 2.7 },
+      { x: -6.4, z: 1.3 },
+      { x: 6.1, z: 2.8 },
       { x: 1.6, z: -5.4 },
     ];
     const crabShellMat = new THREE.MeshPhysicalMaterial({
@@ -1269,70 +1322,109 @@ export class PropsAndWildlife {
 
       const sandY = this.sandField.getHeightAt(p.x, p.z);
       if (p.floats) {
+        const waterDepth = this.sandField.getWaterDepthAt(p.x, p.z);
         const waterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
-        const depth = waterY - sandY;
-        if (depth < 0.09) {
-          // If a mold or sculpt filled in water beneath the boat, smoothly relocate to nearest deep open water!
-          let bestX = p.x;
-          let bestZ = p.z;
-          let bestD = depth;
-          for (let ring = 1; ring <= 8; ring++) {
-            const rad = ring * 0.72;
-            for (let k = 0; k < 14; k++) {
-              const ang = (k / 14) * Math.PI * 2;
-              const tx = THREE.MathUtils.clamp(p.x + Math.cos(ang) * rad, -8.5, 8.5);
-              const tz = THREE.MathUtils.clamp(p.z + Math.sin(ang) * rad, -4.0, 7.6);
-              const d = this.sandField.getWaterSurfaceAt(tx, tz) - this.sandField.getHeightAt(tx, tz);
-              if (d > bestD) {
-                bestD = d;
-                bestX = tx;
-                bestZ = tz;
-              }
-            }
-            if (bestD >= 0.16) break;
-          }
-          if (bestD >= 0.11) {
-            p.x = THREE.MathUtils.lerp(p.x, bestX, Math.min(1, dt * 6));
-            p.z = THREE.MathUtils.lerp(p.z, bestZ, Math.min(1, dt * 6));
+        if (waterDepth > 0.045) {
+          // Real physical fluid-current advection! Pouring water or opening a canal genuinely pushes the boat!
+          const vel = this.sandField.waterSim.getVelocityAt(p.x, p.z);
+          const nextX = THREE.MathUtils.clamp(p.x + vel.x * dt * 0.62, -8.6, 8.6);
+          const nextZ = THREE.MathUtils.clamp(p.z + vel.y * dt * 0.62, -7.6, 8.2);
+          if (this.sandField.getWaterDepthAt(nextX, nextZ) > 0.035) {
+            p.x = nextX;
+            p.z = nextZ;
             p.mesh.position.x = p.x;
             p.mesh.position.z = p.z;
           }
-        }
-        const liveSandY = this.sandField.getHeightAt(p.x, p.z);
-        const liveWaterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
-        if (liveWaterY > liveSandY + 0.04) {
-          const bob = Math.sin(elapsed * 2.8 + p.phase) * 0.03;
-          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, liveWaterY - 0.04 + bob, Math.min(1, dt * 8));
-          p.mesh.rotation.z = Math.sin(elapsed * 2.2 + p.phase) * 0.07;
-          p.mesh.rotation.x = Math.cos(elapsed * 1.7 + p.phase) * 0.05;
-          p.mesh.rotation.y += Math.sin(elapsed * 0.6 + p.phase) * 0.14 * dt;
+          const spd = vel.length();
+          if (spd > 0.12) {
+            const flowHeading = Math.atan2(vel.x, vel.y);
+            let diff = flowHeading - p.mesh.rotation.y;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            p.mesh.rotation.y += diff * Math.min(1, dt * 1.8);
+          } else {
+            p.mesh.rotation.y += Math.sin(elapsed * 0.6 + p.phase) * 0.12 * dt;
+          }
+
+          // Sample real water surface slope for physical wave pitching & rolling!
+          const hL = this.sandField.getWaterSurfaceAt(p.x - 0.25, p.z);
+          const hR = this.sandField.getWaterSurfaceAt(p.x + 0.25, p.z);
+          const hT = this.sandField.getWaterSurfaceAt(p.x, p.z - 0.25);
+          const hB = this.sandField.getWaterSurfaceAt(p.x, p.z + 0.25);
+          const waveRoll = THREE.MathUtils.clamp((hL - hR) * 1.2, -0.25, 0.25);
+          const wavePitch = THREE.MathUtils.clamp((hB - hT) * 1.2, -0.25, 0.25);
+
+          const bob = Math.sin(elapsed * 2.8 + p.phase) * 0.024;
+          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, waterY - 0.035 + bob, Math.min(1, dt * 10));
+          p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, waveRoll + Math.sin(elapsed * 2.2 + p.phase) * 0.05, Math.min(1, dt * 6));
+          p.mesh.rotation.x = THREE.MathUtils.lerp(p.mesh.rotation.x, wavePitch + Math.cos(elapsed * 1.7 + p.phase) * 0.04, Math.min(1, dt * 6));
         } else {
-          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, liveSandY + 0.02, Math.min(1, dt * 8));
-          p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, 0.12, Math.min(1, dt * 4));
+          // Gently beached on sand when water drains away!
+          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, sandY + 0.015, Math.min(1, dt * 8));
+          p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, 0.16, Math.min(1, dt * 4));
           p.mesh.rotation.x = THREE.MathUtils.lerp(p.mesh.rotation.x, 0, Math.min(1, dt * 4));
         }
       } else if (p.kind === 'bridge') {
         const waterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
         const cosR = Math.cos(p.rotationY);
         const sinR = Math.sin(p.rotationY);
-        const end1 = this.sandField.getHeightAt(p.x + cosR * 1.0, p.z - sinR * 1.0);
-        const end2 = this.sandField.getHeightAt(p.x - cosR * 1.0, p.z + sinR * 1.0);
-        const bankMax = Math.max(end1, end2);
-        const bridgeY = Math.max(sandY + 0.06, waterY - 0.04, bankMax - 0.18);
+        const end1 = this.sandField.getHeightAt(p.x + cosR * 1.15, p.z - sinR * 1.15);
+        const end2 = this.sandField.getHeightAt(p.x - cosR * 1.15, p.z + sinR * 1.15);
+        const bankAvg = (end1 + end2) * 0.5;
+        const bridgeY = Math.max(sandY + 0.06, waterY - 0.08, bankAvg - 0.22);
         p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, bridgeY, Math.min(1, dt * 10));
+        // Positive rotation.z lifts local +x (end1) & lowers local -x (end2) -> atan2(end1 - end2, span)!
+        const pitch = THREE.MathUtils.clamp(Math.atan2(end1 - end2, 2.3), -0.24, 0.24);
+        p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, pitch, Math.min(1, dt * 8));
       } else {
-        // Settle seamlessly right onto the sculpted sand castle roof or beach & conform shells/starfish to slope!
+        // Settle seamlessly onto live sand — if digging creates a steep cliff (>38°), shells & starfish
+        // physically slide downhill into the trench instead of floating in mid-air!
         const crownY = getCrownHeight ? getCrownHeight(p.x, p.z) : -999;
         const onCastle = crownY > sandY;
-        const supportY = Math.max(sandY - 0.015, crownY - 0.02);
-        p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, supportY, Math.min(1, dt * 10));
-
+        const n = this.sandField.getNormalAt(p.x, p.z);
         if (!onCastle && (p.kind === 'starfish' || p.kind === 'conch' || p.kind === 'scallop' || p.kind === 'seaglass')) {
-          const n = this.sandField.getNormalAt(p.x, p.z);
-          const qSlope = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+          if (n.y < 0.80) {
+            // Slide downhill along steepest terrain gradient!
+            const slideSpd = (0.86 - n.y) * 5.2;
+            p.x = THREE.MathUtils.clamp(p.x + n.x * slideSpd * dt, -8.8, 8.8);
+            p.z = THREE.MathUtils.clamp(p.z + n.z * slideSpd * dt, -8.2, 8.2);
+            p.mesh.position.x = p.x;
+            p.mesh.position.z = p.z;
+          }
+          const liveY = this.sandField.getHeightAt(p.x, p.z);
+          const liveN = this.sandField.getNormalAt(p.x, p.z);
+          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, liveY - 0.015, Math.min(1, dt * 14));
+          const qSlope = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), liveN);
           const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), p.rotationY);
           p.mesh.quaternion.copy(qSlope).multiply(qYaw);
+        } else {
+          const supportY = Math.max(sandY - 0.015, crownY - 0.02);
+          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, supportY, Math.min(1, dt * 10));
         }
+      }
+    }
+
+    // Dynamic shoreline pebbles follow live sand & roll downhill into dug canals (ZERO floating cliff pebbles!)
+    if (this.pebbleMesh && this.pebbles.length > 0) {
+      let pebblesMoved = false;
+      for (let i = 0; i < this.pebbles.length; i++) {
+        const pb = this.pebbles[i];
+        const n = this.sandField.getNormalAt(pb.x, pb.z);
+        if (n.y < 0.80) {
+          const rollSpd = (0.88 - n.y) * 6.5;
+          pb.x = THREE.MathUtils.clamp(pb.x + n.x * rollSpd * dt, -9.2, 9.2);
+          pb.z = THREE.MathUtils.clamp(pb.z + n.z * rollSpd * dt, -8.6, 8.6);
+          pebblesMoved = true;
+        }
+        const liveY = this.sandField.getHeightAt(pb.x, pb.z);
+        this.pebbleDummy.position.set(pb.x, liveY - 0.014, pb.z);
+        this.pebbleDummy.rotation.set(pb.rx, pb.ry, pb.rz);
+        this.pebbleDummy.scale.set(pb.sx, pb.sy, pb.sz);
+        this.pebbleDummy.updateMatrix();
+        this.pebbleMesh.setMatrixAt(i, this.pebbleDummy.matrix);
+      }
+      if (pebblesMoved || elapsed < 2.0) {
+        this.pebbleMesh.instanceMatrix.needsUpdate = true;
       }
     }
 
@@ -1374,7 +1466,17 @@ export class PropsAndWildlife {
           const speed = 0.68;
           const nx = c.x + (dx / dist) * speed * dt;
           const nz = c.z + (dz / dist) * speed * dt;
-          if (!this.sandField.isUnderwaterAt(nx, nz)) {
+          // Keep hermit crabs clear of water AND placed starfish/shells so they NEVER clip through props!
+          let blockedByProp = false;
+          for (const pr of this.placedProps) {
+            if (pr.kind === 'starfish' || pr.kind === 'conch' || pr.kind === 'scallop' || pr.kind === 'seaglass') {
+              if (Math.hypot(nx - pr.x, nz - pr.z) < 0.85) {
+                blockedByProp = true;
+                break;
+              }
+            }
+          }
+          if (!this.sandField.isUnderwaterAt(nx, nz) && !blockedByProp) {
             c.x = nx;
             c.z = nz;
             c.heading = Math.atan2(dx, dz);
@@ -1383,7 +1485,8 @@ export class PropsAndWildlife {
               leg.rotation.y = Math.sin(c.walkPhase + idx * 1.4) * 0.35;
             });
           } else {
-            c.targetZ = -2.0;
+            c.targetX = THREE.MathUtils.clamp(c.x + (Math.random() - 0.5) * 4.5, -7.8, 7.8);
+            c.targetZ = THREE.MathUtils.clamp(c.z - 1.2 + (Math.random() - 0.5) * 2.5, -6.5, 3.6);
           }
         }
       }
@@ -1394,11 +1497,11 @@ export class PropsAndWildlife {
     }
 
     const gullT = elapsed * 0.25;
-    const gx = Math.sin(gullT) * 12.5;
-    const gz = Math.sin(gullT * 2.0) * 6.5 - 0.5;
-    const gy = 8.4 + Math.sin(gullT * 1.7) * 1.3;
-    const nextGx = Math.sin(gullT + 0.05) * 12.5;
-    const nextGz = Math.sin((gullT + 0.05) * 2.0) * 6.5 - 0.5;
+    const gx = Math.sin(gullT) * 10.5;
+    const gz = Math.sin(gullT * 2.0) * 4.5 + 0.5;
+    const gy = 10.6 + Math.sin(gullT * 1.7) * 1.1;
+    const nextGx = Math.sin(gullT + 0.05) * 10.5;
+    const nextGz = Math.sin((gullT + 0.05) * 2.0) * 4.5 + 0.5;
     this.seagullGroup.position.set(gx, gy, gz);
     this.seagullGroup.rotation.y = Math.atan2(nextGx - gx, nextGz - gz);
     this.seagullGroup.rotation.z = Math.cos(gullT) * 0.24;

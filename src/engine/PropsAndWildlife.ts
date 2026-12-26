@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { updateBoat } from './BoatMotion';
+import { LanternLights } from './LanternLights';
 import type { LoadedTextures } from './TextureLoader';
 import type { PropId, PropInstance, TreasureKind } from '../types';
 import type { SandField } from './SandField';
@@ -39,10 +41,6 @@ interface DynamicPebble {
   rz: number;
 }
 
-interface FlagClothUniform {
-  uTime: { value: number };
-}
-
 /**
  * Photorealistic Coastal Cove Environment + Sculpted Organic 3D Beach Props +
  * Living Wildlife (Hermit Crabs, Swooping Seagull) + Buried Hidden Treasures!
@@ -63,9 +61,13 @@ export class PropsAndWildlife {
   private readonly rockMat: THREE.MeshStandardMaterial;
   private readonly driftwoodMat: THREE.MeshStandardMaterial;
   private readonly shellMat: THREE.MeshPhysicalMaterial;
+  private readonly placedLights: LanternLights;
   private readonly coveLanternLights: THREE.PointLight[] = [];
   private readonly coveLanternFlames: THREE.MeshStandardMaterial[] = [];
-  private readonly flagUniforms: FlagClothUniform[] = [];
+  private readonly propTemplates = new Map<PropId, THREE.Group>();
+  private readonly surfaceNormal = new THREE.Vector3();
+  private readonly up = new THREE.Vector3(0, 1, 0);
+  private readonly yaw = new THREE.Quaternion();
 
   private readonly grassMesh: THREE.InstancedMesh;
   private readonly grassUniform = { uTime: { value: 0 } };
@@ -225,6 +227,7 @@ export class PropsAndWildlife {
     this.buildCoastalCoveRocks();
     this.buildShorelinePebbles();
     this.grassMesh = this.buildCoastalDuneGrass();
+    this.placedLights = new LanternLights(scene);
     this.buildCoveLanternsAndDriftwood();
     this.buildBeachUmbrella();
     this.spawnHermitCrabs();
@@ -348,7 +351,7 @@ export class PropsAndWildlife {
       const sy = s;
       const sz = s * (0.8 + Math.random() * 0.35);
       this.pebbles.push({ x: wx, z: wz, sx, sy, sz, rx, ry, rz });
-      dummy.position.set(wx, wy - 0.012, wz);
+      dummy.position.set(wx, wy - 0.014, wz);
       dummy.rotation.set(rx, ry, rz);
       dummy.scale.set(sx, sy, sz);
       dummy.updateMatrix();
@@ -502,12 +505,10 @@ export class PropsAndWildlife {
       { x: 0.4, z: -7.6 },
     ];
     for (const sp of lanternSpots) {
-      const { group, light, flameMat } = this.createLanternMesh(true);
+      const group = this.createLanternMesh(true);
       const y = this.sandField.getHeightAt(sp.x, sp.z);
       group.position.set(sp.x, y - 0.06, sp.z);
       this.scene.add(group);
-      this.coveLanternLights.push(light);
-      this.coveLanternFlames.push(flameMat);
     }
   }
 
@@ -592,11 +593,7 @@ export class PropsAndWildlife {
     this.scene.add(g);
   }
 
-  private createLanternMesh(tallPost: boolean): {
-    group: THREE.Group;
-    light: THREE.PointLight;
-    flameMat: THREE.MeshStandardMaterial;
-  } {
+  private createLanternMesh(tallPost: boolean): THREE.Group {
     const group = new THREE.Group();
     const h = tallPost ? 1.56 : 0.78;
 
@@ -632,13 +629,15 @@ export class PropsAndWildlife {
     cap.castShadow = true;
     lanternHead.add(cap);
 
+    // At this scale tinted glazing and a specular coat keep the flame visible
+    // without rendering the entire opaque scene again for transmission.
     const glassMat = new THREE.MeshPhysicalMaterial({
       color: '#fff6de',
       roughness: 0.15,
-      transmission: 0.72,
-      thickness: 0.18,
+      clearcoat: 0.8,
       transparent: true,
-      opacity: 0.8,
+      depthWrite: false,
+      opacity: 0.27,
     });
     const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.12, 0.31, 8), glassMat);
     lanternHead.add(glass);
@@ -650,13 +649,16 @@ export class PropsAndWildlife {
       roughness: 0.2,
     });
     const flame = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 10), flameMat);
+    flame.name = 'lantern-flame';
     lanternHead.add(flame);
-
-    const light = new THREE.PointLight('#ffab4c', 0, tallPost ? 11.5 : 7.8, 1.8);
-    lanternHead.add(light);
-
+    this.coveLanternFlames.push(flameMat);
+    if (tallPost) {
+      const light = new THREE.PointLight('#ffab4c', 0, 11.5, 1.8);
+      lanternHead.add(light);
+      this.coveLanternLights.push(light);
+    }
     group.add(lanternHead);
-    return { group, light, flameMat };
+    return group;
   }
 
   /** Realistic sculpted beach hermit crabs using true parametric spiral shells! */
@@ -789,10 +791,20 @@ export class PropsAndWildlife {
   }
 
   public spawnBuriedTreasures(): void {
-    for (const t of this.treasures) {
-      this.scene.remove(t.mesh);
+    // A fresh beach reburies the same treasures. Reuse the meshes and their
+    // GPU buffers instead of constructing a new set after every reset.
+    if (this.treasures.length) {
+      this.foundTreasures = 0;
+      for (const t of this.treasures) {
+        t.found = false;
+        t.popProgress = 0;
+        t.buriedY = this.sandField.getHeightAt(t.x, t.z) - 0.56;
+        t.mesh.position.y = t.buriedY;
+        t.mesh.rotation.y = 0;
+        t.mesh.visible = false;
+      }
+      return;
     }
-    this.treasures.length = 0;
     this.foundTreasures = 0;
 
     // Place all 6 buried treasures on clean open beach sand well outside the starter castle & moat!
@@ -811,6 +823,7 @@ export class PropsAndWildlife {
       const buriedY = surfaceY - 0.56;
       const mesh = this.createTreasureMesh(s.kind);
       mesh.position.set(s.x, buriedY, s.z);
+      mesh.visible = false;
       this.scene.add(mesh);
       this.treasures.push({
         kind: s.kind,
@@ -869,8 +882,8 @@ export class PropsAndWildlife {
         emissiveIntensity: 0.32,
         roughness: 0.08,
         metalness: 0.05,
-        transmission: 0.76,
-        thickness: 0.6,
+        transparent: true,
+        opacity: 0.8,
         ior: 1.77,
         clearcoat: 1.0,
       });
@@ -906,6 +919,7 @@ export class PropsAndWildlife {
       const surfaceY = this.sandField.getHeightAt(t.x, t.z);
       if (surfaceY <= t.buriedY + 0.36) {
         t.found = true;
+        t.mesh.visible = true;
         t.popProgress = 0.001;
         this.foundTreasures++;
         this.particles.emitCelebrationBubbles(t.x, surfaceY + 0.25, t.z, 26);
@@ -932,6 +946,7 @@ export class PropsAndWildlife {
       this.scene.remove(p.mesh);
     }
     this.placedProps.length = 0;
+    this.placedLights.clear();
   }
 
   public placeProp(kind: PropId, wx: number, wz: number, rotationY: number, silent = false): PropInstance {
@@ -940,36 +955,20 @@ export class PropsAndWildlife {
     const floats = kind === 'boat';
     const y = floats ? Math.max(sandY, waterY) : sandY;
 
-    let mesh: THREE.Object3D;
-    let light: THREE.PointLight | undefined;
-
-    if (kind === 'flag_red' || kind === 'flag_blue' || kind === 'flag_gold') {
-      const hex = kind === 'flag_red' ? '#d4483b' : kind === 'flag_blue' ? '#2c6ec4' : '#e6a832';
-      mesh = this.createClothFlagMesh(hex);
-    } else if (kind === 'conch') {
-      mesh = this.createSpiralConchMesh(0.88);
-    } else if (kind === 'scallop') {
-      mesh = this.createScallopMesh(0.82);
-    } else if (kind === 'starfish') {
-      mesh = this.createStarfishMesh();
-    } else if (kind === 'seaglass') {
-      mesh = this.createSeaGlassClusterMesh();
-    } else if (kind === 'bridge') {
-      mesh = this.createDriftwoodBridgeMesh();
-    } else if (kind === 'boat') {
-      mesh = this.createWoodenSailboatMesh();
-    } else {
-      const lan = this.createLanternMesh(false);
-      mesh = lan.group;
-      light = lan.light;
-      this.coveLanternLights.push(lan.light);
-      this.coveLanternFlames.push(lan.flameMat);
+    // Clones share geometry, textures and materials. Each prop still has
+    // independent transforms and floating motion.
+    let template = this.propTemplates.get(kind);
+    if (!template) {
+      template = this.createPropTemplate(kind);
+      this.propTemplates.set(kind, template);
     }
+    const mesh = template.clone();
 
     mesh.position.set(wx, y, wz);
     mesh.rotation.y = rotationY;
     mesh.scale.setScalar(silent ? 1.0 : 0.01);
     this.scene.add(mesh);
+    if (kind === 'lantern') this.placedLights.add(mesh.getObjectByName('lantern-flame')!);
 
     const inst: PropInstance = {
       id: `prop-${++this.propCounter}`,
@@ -981,7 +980,6 @@ export class PropsAndWildlife {
       scale: silent ? 1.0 : 0.01,
       floats,
       mesh,
-      light,
       phase: Math.random() * Math.PI * 2,
     };
     this.placedProps.push(inst);
@@ -989,6 +987,21 @@ export class PropsAndWildlife {
       this.particles.emitSparkleBurst(wx, y + 0.35, wz, 8);
     }
     return inst;
+  }
+
+  private createPropTemplate(kind: PropId): THREE.Group {
+    switch (kind) {
+      case 'flag_red': return this.createClothFlagMesh('#d4483b');
+      case 'flag_blue': return this.createClothFlagMesh('#2c6ec4');
+      case 'flag_gold': return this.createClothFlagMesh('#e6a832');
+      case 'conch': return this.createSpiralConchMesh(0.88);
+      case 'scallop': return this.createScallopMesh(0.82);
+      case 'starfish': return this.createStarfishMesh();
+      case 'seaglass': return this.createSeaGlassClusterMesh();
+      case 'bridge': return this.createDriftwoodBridgeMesh();
+      case 'boat': return this.createWoodenSailboatMesh();
+      case 'lantern': return this.createLanternMesh(false);
+    }
   }
 
   private createClothFlagMesh(colorHex: string): THREE.Group {
@@ -1017,8 +1030,7 @@ export class PropsAndWildlife {
     }
     clothGeo.computeVertexNormals();
 
-    const uTime = { value: 0 };
-    this.flagUniforms.push({ uTime });
+    const { uTime } = this.grassUniform;
 
     const clothMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(colorHex),
@@ -1193,8 +1205,8 @@ export class PropsAndWildlife {
         color: glassColors[i % glassColors.length],
         roughness: 0.28,
         metalness: 0.0,
-        transmission: 0.72,
-        thickness: 0.4,
+        transparent: true,
+        opacity: 0.62,
         ior: 1.52,
         clearcoat: 0.55,
       });
@@ -1291,6 +1303,19 @@ export class PropsAndWildlife {
     return g;
   }
 
+  public updateLanterns(elapsed: number, intensity: number): void {
+    const flicker = 0.92 + Math.sin(elapsed * 9.5) * 0.05 + Math.cos(elapsed * 14.2) * 0.03;
+    const power = intensity * 2.2 * flicker;
+    this.placedLights.update(power);
+    for (const light of this.coveLanternLights) {
+      light.visible = power > 0;
+      light.intensity = power;
+    }
+    for (const flame of this.coveLanternFlames) {
+      flame.emissiveIntensity = 0.25 + intensity * 1.45 * flicker;
+    }
+  }
+
   public update(
     elapsed: number,
     dt: number,
@@ -1299,18 +1324,6 @@ export class PropsAndWildlife {
   ): void {
     this.grassUniform.uTime.value = elapsed;
     this.grassMesh.visible = true;
-
-    for (const f of this.flagUniforms) {
-      f.uTime.value = elapsed;
-    }
-
-    const flicker = 0.92 + Math.sin(elapsed * 9.5) * 0.05 + Math.cos(elapsed * 14.2) * 0.03;
-    for (let i = 0; i < this.coveLanternLights.length; i++) {
-      this.coveLanternLights[i].intensity = lanternIntensity * 2.2 * flicker;
-      if (this.coveLanternFlames[i]) {
-        this.coveLanternFlames[i].emissiveIntensity = 0.25 + lanternIntensity * 1.45 * flicker;
-      }
-    }
 
     for (const p of this.placedProps) {
       if (p.scale < 1) {
@@ -1322,48 +1335,7 @@ export class PropsAndWildlife {
 
       const sandY = this.sandField.getHeightAt(p.x, p.z);
       if (p.floats) {
-        const waterDepth = this.sandField.getWaterDepthAt(p.x, p.z);
-        const waterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
-        if (waterDepth > 0.045) {
-          // Real physical fluid-current advection! Pouring water or opening a canal genuinely pushes the boat!
-          const vel = this.sandField.waterSim.getVelocityAt(p.x, p.z);
-          const nextX = THREE.MathUtils.clamp(p.x + vel.x * dt * 0.62, -8.6, 8.6);
-          const nextZ = THREE.MathUtils.clamp(p.z + vel.y * dt * 0.62, -7.6, 8.2);
-          if (this.sandField.getWaterDepthAt(nextX, nextZ) > 0.035) {
-            p.x = nextX;
-            p.z = nextZ;
-            p.mesh.position.x = p.x;
-            p.mesh.position.z = p.z;
-          }
-          const spd = vel.length();
-          if (spd > 0.12) {
-            const flowHeading = Math.atan2(vel.x, vel.y);
-            let diff = flowHeading - p.mesh.rotation.y;
-            while (diff > Math.PI) diff -= Math.PI * 2;
-            while (diff < -Math.PI) diff += Math.PI * 2;
-            p.mesh.rotation.y += diff * Math.min(1, dt * 1.8);
-          } else {
-            p.mesh.rotation.y += Math.sin(elapsed * 0.6 + p.phase) * 0.12 * dt;
-          }
-
-          // Sample real water surface slope for physical wave pitching & rolling!
-          const hL = this.sandField.getWaterSurfaceAt(p.x - 0.25, p.z);
-          const hR = this.sandField.getWaterSurfaceAt(p.x + 0.25, p.z);
-          const hT = this.sandField.getWaterSurfaceAt(p.x, p.z - 0.25);
-          const hB = this.sandField.getWaterSurfaceAt(p.x, p.z + 0.25);
-          const waveRoll = THREE.MathUtils.clamp((hL - hR) * 1.2, -0.25, 0.25);
-          const wavePitch = THREE.MathUtils.clamp((hB - hT) * 1.2, -0.25, 0.25);
-
-          const bob = Math.sin(elapsed * 2.8 + p.phase) * 0.024;
-          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, waterY - 0.035 + bob, Math.min(1, dt * 10));
-          p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, waveRoll + Math.sin(elapsed * 2.2 + p.phase) * 0.05, Math.min(1, dt * 6));
-          p.mesh.rotation.x = THREE.MathUtils.lerp(p.mesh.rotation.x, wavePitch + Math.cos(elapsed * 1.7 + p.phase) * 0.04, Math.min(1, dt * 6));
-        } else {
-          // Gently beached on sand when water drains away!
-          p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, sandY + 0.015, Math.min(1, dt * 8));
-          p.mesh.rotation.z = THREE.MathUtils.lerp(p.mesh.rotation.z, 0.16, Math.min(1, dt * 4));
-          p.mesh.rotation.x = THREE.MathUtils.lerp(p.mesh.rotation.x, 0, Math.min(1, dt * 4));
-        }
+        updateBoat(p, this.sandField, elapsed, dt);
       } else if (p.kind === 'bridge') {
         const waterY = this.sandField.getWaterSurfaceAt(p.x, p.z);
         const cosR = Math.cos(p.rotationY);
@@ -1381,7 +1353,7 @@ export class PropsAndWildlife {
         // physically slide downhill into the trench instead of floating in mid-air!
         const crownY = getCrownHeight ? getCrownHeight(p.x, p.z) : -999;
         const onCastle = crownY > sandY;
-        const n = this.sandField.getNormalAt(p.x, p.z);
+        const n = this.sandField.getNormalAt(p.x, p.z, this.surfaceNormal);
         if (!onCastle && (p.kind === 'starfish' || p.kind === 'conch' || p.kind === 'scallop' || p.kind === 'seaglass')) {
           if (n.y < 0.80) {
             // Slide downhill along steepest terrain gradient!
@@ -1392,11 +1364,10 @@ export class PropsAndWildlife {
             p.mesh.position.z = p.z;
           }
           const liveY = this.sandField.getHeightAt(p.x, p.z);
-          const liveN = this.sandField.getNormalAt(p.x, p.z);
+          const liveN = this.sandField.getNormalAt(p.x, p.z, this.surfaceNormal);
           p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, liveY - 0.015, Math.min(1, dt * 14));
-          const qSlope = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), liveN);
-          const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), p.rotationY);
-          p.mesh.quaternion.copy(qSlope).multiply(qYaw);
+          this.yaw.setFromAxisAngle(this.up, p.rotationY);
+          p.mesh.quaternion.setFromUnitVectors(this.up, liveN).multiply(this.yaw);
         } else {
           const supportY = Math.max(sandY - 0.015, crownY - 0.02);
           p.mesh.position.y = THREE.MathUtils.lerp(p.mesh.position.y, supportY, Math.min(1, dt * 10));
@@ -1404,26 +1375,30 @@ export class PropsAndWildlife {
       }
     }
 
-    // Dynamic shoreline pebbles follow live sand & roll downhill into dug canals (ZERO floating cliff pebbles!)
+    this.updateLanterns(elapsed, lanternIntensity);
+
+    // Keep stationary pebbles seated when erosion or a brush lowers the bed.
     if (this.pebbleMesh && this.pebbles.length > 0) {
       let pebblesMoved = false;
       for (let i = 0; i < this.pebbles.length; i++) {
         const pb = this.pebbles[i];
-        const n = this.sandField.getNormalAt(pb.x, pb.z);
+        const n = this.sandField.getNormalAt(pb.x, pb.z, this.surfaceNormal);
         if (n.y < 0.80) {
           const rollSpd = (0.88 - n.y) * 6.5;
           pb.x = THREE.MathUtils.clamp(pb.x + n.x * rollSpd * dt, -9.2, 9.2);
           pb.z = THREE.MathUtils.clamp(pb.z + n.z * rollSpd * dt, -8.6, 8.6);
-          pebblesMoved = true;
         }
-        const liveY = this.sandField.getHeightAt(pb.x, pb.z);
-        this.pebbleDummy.position.set(pb.x, liveY - 0.014, pb.z);
+        const liveY = this.sandField.getHeightAt(pb.x, pb.z) - 0.014;
+        const previousY = this.pebbleMesh.instanceMatrix.array[i * 16 + 13];
+        if (n.y >= 0.80 && Math.abs(previousY - liveY) < 0.0005) continue;
+        pebblesMoved = true;
+        this.pebbleDummy.position.set(pb.x, liveY, pb.z);
         this.pebbleDummy.rotation.set(pb.rx, pb.ry, pb.rz);
         this.pebbleDummy.scale.set(pb.sx, pb.sy, pb.sz);
         this.pebbleDummy.updateMatrix();
         this.pebbleMesh.setMatrixAt(i, this.pebbleDummy.matrix);
       }
-      if (pebblesMoved || elapsed < 2.0) {
+      if (pebblesMoved) {
         this.pebbleMesh.instanceMatrix.needsUpdate = true;
       }
     }

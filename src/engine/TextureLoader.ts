@@ -8,7 +8,7 @@ export interface PBRTextureSet {
 
 export interface LoadedTextures {
   sandDry: PBRTextureSet;
-  sandWet: PBRTextureSet;
+  sandWet: Pick<PBRTextureSet, 'albedo' | 'normal'>;
   rockGranite: PBRTextureSet;
   driftwood: PBRTextureSet;
   shellNacre: PBRTextureSet;
@@ -96,13 +96,25 @@ export async function loadAllTextures(renderer: THREE.WebGLRenderer): Promise<Lo
 
   const [sandDry, sandWet, rockGranite, driftwood, shellNacre, skyDay, skySunset] = await Promise.all([
     loadSet('sand_dry'),
-    loadSet('sand_wet'),
+    // Wet roughness comes from the live saturation field.
+    Promise.all([
+      loadTex('./textures/sand_wet_albedo.webp', true),
+      loadTex('./textures/sand_wet_normal.webp', false),
+    ]).then(([albedo, normal]) => ({ albedo, normal })),
     loadSet('rock_granite'),
     loadSet('driftwood'),
     loadSet('shell_nacre'),
     loadTex('./textures/sky_day.webp', true, false),
     loadTex('./textures/sky_sunset.webp', true, false),
   ]);
+
+  // The dense, repeated sand maps dominate fragment cost. Preserve more
+  // directional samples for colour at grazing angles than for grain relief.
+  for (const set of [sandDry, sandWet]) {
+    set.albedo.anisotropy = Math.min(maxAniso, 8);
+    set.normal.anisotropy = Math.min(maxAniso, 4);
+  }
+  sandDry.roughness.anisotropy = Math.min(maxAniso, 4);
 
   skyDay.wrapS = THREE.RepeatWrapping;
   skySunset.wrapS = THREE.RepeatWrapping;

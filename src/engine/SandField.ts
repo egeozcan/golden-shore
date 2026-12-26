@@ -1,7 +1,31 @@
 import * as THREE from 'three';
+import { sweepRake } from './Rake.ts';
+import { createMoldShape, MOLD_DIMENSIONS, type MoldShape } from './MoldShape.ts';
+import { createFieldTexture, encodeHalf } from './FieldTexture.ts';
 import type { LoadedTextures } from './TextureLoader';
 import type { MoldId } from '../types';
 import type { WaterSimulation } from './WaterSimulation';
+
+const TILE = 8;
+const BRUSH_SETTLING_TICKS = 57;
+const DAMP_SLOPE = 1.14;
+const PICK_EPSILON = 1e-8;
+
+/** Intersect a front-facing plane in cell coordinates, then test its triangular half. */
+function hitTriangle(
+  y: number, dy: number, u: number, v: number, du: number, dv: number,
+  height: number, riseU: number, riseV: number
+): number {
+  const approach = du * riseU + dv * riseV - dy;
+  if (approach <= 0) return Infinity;
+  const t = (y - height - u * riseU - v * riseV) / approach;
+  const x = u + t * du, z = v + t * dv;
+  // Both triangles include their shared edge despite projection roundoff.
+  if (t < -PICK_EPSILON || x < -PICK_EPSILON || z < -PICK_EPSILON || x + z > 1 + PICK_EPSILON) {
+    return Infinity;
+  }
+  return Math.max(0, t);
+}
 
 export interface SandSnapshot {
   height: Float32Array;
@@ -9,21 +33,16 @@ export interface SandSnapshot {
   compaction: Float32Array;
   detail: Float32Array;
   waterDepth: Float32Array;
+  sediment: Float32Array;
 }
 
 /**
- * AAA Photorealistic 361x361 Deformable Granular Sand Terrain (5.55 cm precision!):
- * - EVERY single bucket-made Castle Tower, Royal Keep, Fortress Wall, Pyramid, and Sea Turtle
- *   is sculpted 100% DIRECTLY into this real modifiable sand field! You can dig straight through
- *   castles, slice towers in half, pour dry sand over them, rake grooves across them, smooth them,
- *   or flood/erode them with water!
- * - Cohesion-aware granular physics: dry sand slumps at ~34°, packed damp castle sand holds crisp ~75° walls!
- * - World-space TRIPLANAR PBR quartz sand mapping + 5-step GPU Horizon Micro-Self-Shadowing!
- * - Coupled directly with WaterSimulation: pixel-accurate underwater caustics, physical wet-sand optics,
- *   and capillary moisture boundaries (zero blurry mud smudges!).
+ * The sand surface is a heightfield with moisture, packing and tool marks.
+ * Molds and brushes edit the same vertices. Water samples every other one.
+ * Local changes wake nearby grains and update only affected mesh regions.
  */
 export class SandField {
-  public readonly gridSize = 361;
+  public readonly gridSize: number;
   public readonly worldSize = 20.0;
   public readonly halfSize = 10.0;
   public readonly cellSize: number;
@@ -37,15 +56,29 @@ export class SandField {
   public readonly mesh: THREE.Mesh;
   public readonly outerSkirtMesh: THREE.Mesh;
   public readonly geometry: THREE.BufferGeometry;
+  // Covers the deepest channel and the highest mound on the headland.
+  private readonly bounds = new THREE.Box3(
+    new THREE.Vector3(-this.halfSize, -2, -this.halfSize),
+    new THREE.Vector3(this.halfSize, 6, this.halfSize)
+  );
+  private readonly rayEntry = new THREE.Vector3();
 
-  /** 361x361 HalfFloat RGBA terrain map: R=height, G=wetness, B=detail, A=cavityAO */
+  /** The water renderer and micro-shadows need only the elevation. */
   public readonly terrainTexture: THREE.DataTexture;
   private readonly terrainHalfData: Uint16Array;
+
+  // Keep the material separate so evaporation never rebuilds vertices, normals or elevation.
+  public readonly surfaceTexture: THREE.DataTexture;
+  private readonly surfaceBytes: Uint8Array;
+  private readonly wetRows: Uint8Array;
+  private dryingPhase = 0;
+  private simulationRemainder = 0;
 
   public readonly waterSim: WaterSimulation;
 
   private readonly shaderUniforms = {
     uTerrainTex: { value: null as THREE.DataTexture | null },
+    uSurfaceTex: { value: null as THREE.DataTexture | null },
     uFluidTex: { value: null as THREE.DataTexture | null },
     uSandWetAlbedo: { value: null as THREE.Texture | null },
     uSandWetNormal: { value: null as THREE.Texture | null },
@@ -54,20 +87,20 @@ export class SandField {
     uBiolum: { value: 0 },
   };
 
-  private dirtyMinX = 0;
-  private dirtyMaxX = 0;
-  private dirtyMinZ = 0;
-  private dirtyMaxZ = 0;
+  private readonly tileCount: number;
+  private readonly dirtyTiles: Uint8Array;
   private isDirty = false;
 
-  private slumpMinX = 0;
-  private slumpMaxX = -1;
-  private slumpMinZ = 0;
-  private slumpMaxZ = -1;
-  private slumpTimer = 0;
+  // Each disturbed patch settles independently, even during long strokes.
+  private readonly settlingTicks: Uint8Array;
+  private settling = false;
+  private readonly neighborOffsets: number[];
+  private brushScratch = new Float32Array(0);
 
   private readonly undoStack: SandSnapshot[] = [];
   private readonly maxUndo = 15;
+  private spareSnapshot?: SandSnapshot;
+  private readonly unwrittenBuffers: Float32Array[] = [];
 
   public get seaLevel(): number {
     return this.waterSim.seaLevel;
@@ -75,8 +108,14 @@ export class SandField {
 
   constructor(textures: LoadedTextures, waterSim: WaterSimulation) {
     this.waterSim = waterSim;
+    // Every other sand vertex coincides exactly with a water sample.
+    this.gridSize = 2 * (waterSim.gridSize - 1) + 1;
     const N = this.gridSize;
     this.cellSize = this.worldSize / (N - 1);
+    this.tileCount = Math.ceil(N / TILE);
+    this.dirtyTiles = new Uint8Array(this.tileCount ** 2);
+    this.settlingTicks = new Uint8Array(this.tileCount ** 2);
+    this.neighborOffsets = [-1, 1, -N, N, -N - 1, -N + 1, N - 1, N + 1];
 
     const count = N * N;
     this.height = new Float32Array(count);
@@ -85,19 +124,15 @@ export class SandField {
     this.detail = new Float32Array(count);
     this.baseHeight = new Float32Array(count);
 
-    this.terrainHalfData = new Uint16Array(count * 4);
-    this.terrainTexture = new THREE.DataTexture(
-      this.terrainHalfData,
-      N,
-      N,
-      THREE.RGBAFormat,
-      THREE.HalfFloatType
-    );
-    this.terrainTexture.minFilter = THREE.LinearFilter;
-    this.terrainTexture.magFilter = THREE.LinearFilter;
-    this.terrainTexture.wrapS = THREE.ClampToEdgeWrapping;
-    this.terrainTexture.wrapT = THREE.ClampToEdgeWrapping;
-    this.terrainTexture.flipY = false;
+    this.surfaceBytes = new Uint8Array(count * 4);
+    this.wetRows = new Uint8Array(N);
+    this.surfaceTexture = new THREE.DataTexture(this.surfaceBytes, N, N, THREE.RGBAFormat);
+    this.surfaceTexture.minFilter = this.surfaceTexture.magFilter = THREE.LinearFilter;
+    this.shaderUniforms.uSurfaceTex.value = this.surfaceTexture;
+
+    const terrain = createFieldTexture(N, 1);
+    this.terrainHalfData = terrain.data;
+    this.terrainTexture = terrain.texture;
 
     this.shaderUniforms.uTerrainTex.value = this.terrainTexture;
     this.shaderUniforms.uFluidTex.value = waterSim.fluidTexture;
@@ -106,6 +141,10 @@ export class SandField {
 
     this.geometry = new THREE.PlaneGeometry(this.worldSize, this.worldSize, N - 1, N - 1);
     this.geometry.rotateX(-Math.PI / 2);
+    (this.geometry.attributes.position as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
+    (this.geometry.attributes.normal as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
+    this.geometry.boundingBox = this.bounds;
+    this.geometry.boundingSphere = this.bounds.getBoundingSphere(new THREE.Sphere());
 
     const mat = new THREE.MeshStandardMaterial({
       map: textures.sandDry.albedo,
@@ -148,6 +187,7 @@ export class SandField {
           #include <common>
           uniform sampler2D uTerrainTex;
           uniform sampler2D uFluidTex;
+          uniform sampler2D uSurfaceTex;
           uniform sampler2D uSandWetAlbedo;
           uniform sampler2D uSandWetNormal;
           uniform float uTime;
@@ -157,29 +197,20 @@ export class SandField {
           varying vec3 vSandWorldNorm;
           varying vec2 vFieldUv;
 
-          // World-space TRIPLANAR sampling: crisp individual sand grains even on steep castle walls!
-          vec3 triplanarAlbedo(sampler2D tex, vec3 wp, vec3 wn, float scale) {
-            if (wn.y > 0.93) {
-              return texture2D(tex, wp.xz * scale).rgb;
-            }
-            vec3 blend = pow(abs(wn), vec3(4.5));
-            blend /= max(0.0001, blend.x + blend.y + blend.z);
-            vec3 cx = texture2D(tex, wp.zy * scale).rgb;
-            vec3 cy = texture2D(tex, wp.xz * scale).rgb;
-            vec3 cz = texture2D(tex, wp.xy * scale).rgb;
-            return cx * blend.x + cy * blend.y + cz * blend.z;
+          // Share the projection weights across all seven material samples.
+          // Compute derivatives before the material branches so mip levels
+          // remain continuous across the wet edge and the lips of cliffs.
+          vec3 sandWeights, sandDx, sandDy;
+          vec3 sandSample(sampler2D tex, vec3 wp, float scale) {
+            vec3 y = textureGrad(tex, wp.xz * scale, sandDx.xz * scale, sandDy.xz * scale).rgb;
+            if (sandWeights.y == 1.0) return y;
+            vec3 x = textureGrad(tex, wp.zy * scale, sandDx.zy * scale, sandDy.zy * scale).rgb;
+            vec3 z = textureGrad(tex, wp.xy * scale, sandDx.xy * scale, sandDy.xy * scale).rgb;
+            return x * sandWeights.x + y * sandWeights.y + z * sandWeights.z;
           }
 
-          vec3 triplanarNormal(sampler2D tex, vec3 wp, vec3 wn, float scale) {
-            if (wn.y > 0.93) {
-              return normalize(texture2D(tex, wp.xz * scale).xyz * 2.0 - 1.0);
-            }
-            vec3 blend = pow(abs(wn), vec3(4.5));
-            blend /= max(0.0001, blend.x + blend.y + blend.z);
-            vec3 nx = texture2D(tex, wp.zy * scale).xyz * 2.0 - 1.0;
-            vec3 ny = texture2D(tex, wp.xz * scale).xyz * 2.0 - 1.0;
-            vec3 nz = texture2D(tex, wp.xy * scale).xyz * 2.0 - 1.0;
-            return normalize(nx * blend.x + ny * blend.y + nz * blend.z);
+          vec3 sandNormal(sampler2D tex, float scale) {
+            return normalize(sandSample(tex, vSandWorldPos, scale) * 2.0 - 1.0);
           }
 
           float hashSparkle(vec2 p) {
@@ -226,45 +257,41 @@ export class SandField {
         .replace(
           '#include <map_fragment>',
           /* glsl */ `
-          vec2 clampedUv = clamp(vFieldUv, 0.001, 0.999);
-          vec4 terr = texture2D(uTerrainTex, clampedUv);
-          vec4 fluid = texture2D(uFluidTex, clampedUv);
-          float hTerr = terr.r;
-          float wetness = clamp(terr.g, 0.0, 1.0);
-          float detailCh = clamp(terr.b, -1.0, 1.0);
-          float cavityAO = clamp(terr.a, 0.32, 1.0);
+          // Domain endpoints lie at texel centers, separately for the two resolutions.
+          vec2 clampedUv = vFieldUv + (0.5 - vFieldUv) / vec2(textureSize(uTerrainTex, 0));
+          vec2 fluidUv = vFieldUv + (0.5 - vFieldUv) / vec2(textureSize(uFluidTex, 0));
+          vec4 surface = texture2D(uSurfaceTex, clampedUv);
+          vec4 fluid = texture2D(uFluidTex, fluidUv);
+          float hTerr = vSandWorldPos.y;
+          float wetness = surface.r;
+          float detailCh = (surface.b * 255.0 - 128.0) / 127.0;
+          float cavityAO = surface.a;
 
-          // Smooth pixel-accurate shoreline capillary moisture from exact height vs live water surface
-          // (completely eliminates any coarse grid teeth along curved moat banks!)
+          // Use the fine sand moisture to shape the leading edge of a wave.
+          // The coarser water grid alone leaves steps across shallow banks.
           float waterSurfH = fluid.r;
           float simDepth = fluid.g;
           vec2 flowVel = fluid.ba;
-          float subDepth = simDepth > 0.0015 ? max(0.0, waterSurfH - vSandWorldPos.y) : 0.0;
-          float nearWaterCapillary = simDepth > 0.0005
-            ? smoothstep(0.11, -0.01, vSandWorldPos.y - waterSurfH) * smoothstep(0.0005, 0.025, simDepth)
-            : 0.0;
-          // Soft 4-tap wetness smoothing removes any remaining 2:1 cell corner steps
-          float duW = 1.0 / 360.0;
-          float wetSmooth = (
-            wetness * 2.0 +
-            texture2D(uTerrainTex, clamp(clampedUv + vec2(duW, 0.0), 0.001, 0.999)).g +
-            texture2D(uTerrainTex, clamp(clampedUv - vec2(duW, 0.0), 0.001, 0.999)).g +
-            texture2D(uTerrainTex, clamp(clampedUv + vec2(0.0, duW), 0.001, 0.999)).g +
-            texture2D(uTerrainTex, clamp(clampedUv - vec2(0.0, duW), 0.001, 0.999)).g
-          ) / 6.0;
-          wetness = max(wetSmooth, nearWaterCapillary);
+          float subDepth = max(0.0, waterSurfH - hTerr);
+          float nearWaterCapillary = (1.0 - smoothstep(-0.01, 0.11, hTerr - waterSurfH))
+                                   * smoothstep(-0.055, 0.028, simDepth)
+                                   * smoothstep(-0.06, 0.34, wetness);
+          wetness = max(wetness, nearWaterCapillary);
 
           vec3 wn = normalize(vSandWorldNorm);
+          sandDx = dFdx(vSandWorldPos);
+          sandDy = dFdy(vSandWorldPos);
+          sandWeights = vec3(0.0, 1.0, 0.0);
+          if (wn.y <= 0.93) {
+            vec3 weights = pow(abs(wn), vec3(4.5));
+            sandWeights = weights / (weights.x + weights.y + weights.z);
+          }
 
           // Multi-scale real quartz grain textures + crisp procedural mineral speckles
           // (eliminates any smooth clay/playdough feel on open sunlit beach sand!)
-          vec3 dryGrain = triplanarAlbedo(map, vSandWorldPos, wn, 1.05);
-          vec3 dryMicro = triplanarAlbedo(map, vSandWorldPos + vec3(3.7, 1.1, 2.3), wn, 2.85);
+          vec3 dryGrain = sandSample(map, vSandWorldPos, 1.05);
+          vec3 dryMicro = sandSample(map, vSandWorldPos + vec3(3.7, 1.1, 2.3), 2.85);
           dryGrain = mix(dryGrain, dryMicro, 0.42);
-
-          vec3 wetGrain = triplanarAlbedo(uSandWetAlbedo, vSandWorldPos, wn, 1.02);
-          vec3 wetMicro = triplanarAlbedo(uSandWetAlbedo, vSandWorldPos + vec3(2.1, 0.9, 4.3), wn, 2.65);
-          wetGrain = mix(wetGrain, wetMicro, 0.38);
 
           // Procedural mineral quartz/shell/mica micro-speckles so sand ALWAYS reads as granular grains!
           vec2 gCell1 = floor(vSandWorldPos.xz * 56.0 + vSandWorldPos.y * 38.0);
@@ -290,12 +317,17 @@ export class SandField {
 
           // Rich warm golden Mediterranean quartz sand (tamed exposure so sunlit ridges NEVER blow out chalk-white!)
           vec3 dryRich = pow(max(dryGrain, vec3(0.001)), vec3(1.24));
-          vec3 wetRich = pow(max(wetGrain, vec3(0.001)), vec3(1.20));
-
           vec3 warmDry = dryRich * (vec3(0.86, 0.74, 0.56) + macroVar + mineralSpeck + rippleTone);
-          vec3 richWet = mix(wetRich * (vec3(0.68, 0.57, 0.43) + mineralSpeck * 0.7), pow(max(warmDry, vec3(0.001)), vec3(1.30)) * 0.72, 0.40);
-
-          vec3 baseSand = mix(warmDry, richWet, wetMix);
+          vec3 baseSand = warmDry;
+          if (wetMix > 0.0) {
+            vec3 wetGrain = sandSample(uSandWetAlbedo, vSandWorldPos, 1.02);
+            vec3 wetMicro = sandSample(uSandWetAlbedo, vSandWorldPos + vec3(2.1, 0.9, 4.3), 2.65);
+            wetGrain = mix(wetGrain, wetMicro, 0.38);
+            vec3 wetRich = pow(max(wetGrain, vec3(0.001)), vec3(1.20));
+            vec3 richWet = mix(wetRich * (vec3(0.68, 0.57, 0.43) + mineralSpeck * 0.7),
+                               pow(max(warmDry, vec3(0.001)), vec3(1.30)) * 0.72, 0.40);
+            baseSand = mix(warmDry, richWet, wetMix);
+          }
 
           // Subtle organic granular variation on steep carved sand walls
           float steepness = clamp(1.0 - wn.y, 0.0, 1.0);
@@ -336,8 +368,7 @@ export class SandField {
           float roughnessFactor = roughness;
           vec4 texelRoughness = texture2D(roughnessMap, vSandWorldPos.xz * 0.95);
           roughnessFactor *= texelRoughness.g;
-          vec4 tR = texture2D(uTerrainTex, clamp(vFieldUv, 0.001, 0.999));
-          float wState = clamp(tR.g, 0.0, 1.0);
+          float wState = wetness;
           float flatShore = smoothstep(0.72, 0.94, normalize(vSandWorldNorm).y);
           // Dry sand matte (0.88-0.96), damp castle sand granular (0.64), saturated fresh swash glistening (0.17)!
           float dampRough = mix(clamp(roughnessFactor, 0.85, 0.96), 0.62, smoothstep(0.10, 0.72, wState));
@@ -347,16 +378,19 @@ export class SandField {
         .replace(
           '#include <normal_fragment_maps>',
           /* glsl */ `
-          vec3 nW = normalize(vSandWorldNorm);
-          vec3 nDry = triplanarNormal(normalMap, vSandWorldPos, nW, 1.08);
-          vec3 nDryMicro = triplanarNormal(normalMap, vSandWorldPos, nW, 3.1);
-          vec3 nWet = triplanarNormal(uSandWetNormal, vSandWorldPos, nW, 1.02);
-          float wN = clamp(texture2D(uTerrainTex, clamp(vFieldUv, 0.001, 0.999)).g, 0.0, 1.0);
-          // Crisp tactile quartz-grain normal relief + gentle wind-ripple ridges on dry flat beach!
-          vec3 dryComb = normalize(nDry * 0.56 + nDryMicro * 0.44);
-          vec3 wetComb = normalize(nWet * 0.62 + nDryMicro * 0.38);
-          vec3 mapN = mix(dryComb, wetComb, smoothstep(0.12, 0.88, wN));
-          float nScale = mix(2.15, 0.92, smoothstep(0.18, 0.94, wN));
+          vec3 nW = wn;
+          vec3 nDryMicro = sandNormal(normalMap, 3.1);
+          float wN = wetness;
+          float wetWeight = smoothstep(0.12, 0.88, wN);
+          vec3 mapN = vec3(0.0);
+          if (wetWeight < 1.0) {
+            mapN = normalize(sandNormal(normalMap, 1.08) * 0.56 + nDryMicro * 0.44);
+          }
+          if (wetWeight > 0.0) {
+            vec3 wetComb = normalize(sandNormal(uSandWetNormal, 1.02) * 0.62 + nDryMicro * 0.38);
+            mapN = mix(mapN, wetComb, wetWeight);
+          }
+          float nScale = mix(2.15, 0.92, smoothstep(0.18, 0.94, wN)) * (1.0 - 0.18 * surface.g);
           mapN.xy *= nScale;
           float rippleGrad = cos(vSandWorldPos.z * 11.5 + sin(vSandWorldPos.x * 1.4 + vSandWorldPos.z * 0.7) * 1.8);
           float rippleMask = smoothstep(0.86, 0.98, nW.y) * (1.0 - smoothstep(0.08, 0.42, wN));
@@ -374,9 +408,7 @@ export class SandField {
           // Sparkling sunlit micro-quartz crystal glints on dry & damp sand!
           vec3 viewDirW = normalize(cameraPosition - vSandWorldPos);
           vec3 halfVec = normalize(normalize(uSunDir) + viewDirW);
-          vec4 stEnd = texture2D(uTerrainTex, clamp(vFieldUv, 0.001, 0.999));
-          vec4 flEnd = texture2D(uFluidTex, clamp(vFieldUv, 0.001, 0.999));
-          float dryMask = 1.0 - smoothstep(0.15, 0.68, stEnd.g);
+          float dryMask = 1.0 - smoothstep(0.15, 0.68, wetness);
           vec2 grainCell = floor(vSandWorldPos.xz * 78.0 + vSandWorldPos.y * 52.0);
           float gRnd1 = hashSparkle(grainCell);
           float gRnd2 = hashSparkle(grainCell + vec2(59.2, 13.7));
@@ -389,7 +421,7 @@ export class SandField {
           if (uBiolum > 0.02) {
             float nearWaterY = 1.0 - smoothstep(0.28, 0.62, vSandWorldPos.y);
             float flatMask = smoothstep(0.72, 0.94, normalize(vSandWorldNorm).y);
-            float shoreBand = smoothstep(0.55, 0.96, stEnd.g) * nearWaterY * flatMask * (1.0 - smoothstep(0.06, 0.35, flEnd.g));
+            float shoreBand = smoothstep(0.55, 0.96, wetness) * nearWaterY * flatMask * (1.0 - smoothstep(0.06, 0.35, simDepth));
             float bioPulse = 0.55 + 0.45 * sin(uTime * 2.4 + vSandWorldPos.x * 1.3 + vSandWorldPos.z * 2.1);
             float bioGrain = smoothstep(0.85, 0.995, gRnd1);
             gl_FragColor.rgb += vec3(0.08, 0.76, 0.96) * shoreBand * (0.06 + 0.38 * bioGrain) * bioPulse * uBiolum;
@@ -408,6 +440,12 @@ export class SandField {
     // Seamless outer coastal sand & submerged seabed collar under the cliffs & offshore water
     this.outerSkirtMesh = this.buildOuterCoastalSkirt(textures);
 
+    for (let z = 0; z < N; z++) {
+      const wz = this.indexToWorld(z);
+      for (let x = 0; x < N; x++) {
+        this.baseHeight[z * N + x] = this.evalNaturalBeachHeight(this.indexToWorld(x), wz);
+      }
+    }
     this.resetBeach(false);
   }
 
@@ -477,51 +515,70 @@ export class SandField {
     if (pushUndo) {
       this.pushUndo();
     }
+    this.settlingTicks.fill(0);
+    this.settling = false;
     const N = this.gridSize;
-    for (let iz = 0; iz < N; iz++) {
-      const wz = this.indexToWorld(iz);
-      for (let ix = 0; ix < N; ix++) {
-        const wx = this.indexToWorld(ix);
-        const idx = iz * N + ix;
-        const h = this.evalNaturalBeachHeight(wx, wz);
-
-        this.height[idx] = h;
-        this.baseHeight[idx] = h;
-        this.compaction[idx] = 0.18;
-        this.detail[idx] = 0;
-        this.wetness[idx] = THREE.MathUtils.clamp(1.0 - (h - this.seaLevel) / 0.52, 0, 1);
-      }
+    this.height.set(this.baseHeight);
+    this.compaction.fill(0.18);
+    this.detail.fill(0);
+    for (let i = 0; i < this.height.length; i++) {
+      this.wetness[i] = THREE.MathUtils.clamp(1 - (this.height[i] - this.seaLevel) / 0.52, 0, 1);
     }
 
     this.waterSim.syncBedFromSand(this.height, N);
     this.waterSim.resetOcean();
-    this.markDirty(0, N - 1, 0, N - 1);
     this.syncGeometry(true);
   }
 
-  public pushUndo(): void {
-    this.undoStack.push({
-      height: new Float32Array(this.height),
-      wetness: new Float32Array(this.wetness),
-      compaction: new Float32Array(this.compaction),
-      detail: new Float32Array(this.detail),
-      waterDepth: new Float32Array(this.waterSim.depth),
-    });
-    if (this.undoStack.length > this.maxUndo) {
-      this.undoStack.shift();
+  private allocateSnapshot(): SandSnapshot {
+    return {
+      height: new Float32Array(this.height.length),
+      wetness: new Float32Array(this.wetness.length),
+      compaction: new Float32Array(this.compaction.length),
+      detail: new Float32Array(this.detail.length),
+      waterDepth: new Float32Array(this.waterSim.depth.length),
+      sediment: new Float32Array(this.waterSim.sediment.length),
+    };
+  }
+
+  private prepareUndo(): void {
+    if (this.undoStack.length === this.maxUndo) return;
+    if (!this.spareSnapshot) {
+      this.spareSnapshot = this.allocateSnapshot();
+      this.unwrittenBuffers.push(...Object.values(this.spareSnapshot));
     }
+    // Large typed arrays are backed lazily. Touch one field per frame so
+    // the first stroke needn't fault in four megabytes of pages at once.
+    this.unwrittenBuffers.pop()?.fill(0);
+  }
+
+  public pushUndo(): void {
+    const reuse = this.undoStack.length === this.maxUndo ? this.undoStack.shift() : this.spareSnapshot;
+    this.spareSnapshot = undefined;
+    this.unwrittenBuffers.length = 0;
+    const snap = reuse ?? this.allocateSnapshot();
+    snap.height.set(this.height);
+    snap.wetness.set(this.wetness);
+    snap.compaction.set(this.compaction);
+    snap.detail.set(this.detail);
+    snap.waterDepth.set(this.waterSim.depth);
+    snap.sediment.set(this.waterSim.sediment);
+    this.undoStack.push(snap);
   }
 
   public undo(): boolean {
     const snap = this.undoStack.pop();
     if (!snap) return false;
+    this.spareSnapshot = snap;
+    this.unwrittenBuffers.length = 0;
     this.height.set(snap.height);
     this.wetness.set(snap.wetness);
     this.compaction.set(snap.compaction);
     this.detail.set(snap.detail);
     this.waterSim.syncBedFromSand(this.height, this.gridSize);
-    this.waterSim.restoreDepth(snap.waterDepth);
-    this.markDirty(0, this.gridSize - 1, 0, this.gridSize - 1);
+    this.settlingTicks.fill(0);
+    this.settling = false;
+    this.waterSim.restoreDepth(snap.waterDepth, snap.sediment);
     this.syncGeometry(true);
     return true;
   }
@@ -536,6 +593,63 @@ export class SandField {
 
   public indexToWorld(i: number): number {
     return -this.halfSize + i * this.cellSize;
+  }
+
+  /** Walk the cells crossed by the ray in front-to-back order (2D DDA). */
+  public intersectRay(ray: THREE.Ray, out: THREE.Vector3): boolean {
+    const { origin, direction } = ray;
+    const entry = this.bounds.containsPoint(origin) ? origin : ray.intersectBox(this.bounds, this.rayEntry);
+    if (!entry) return false;
+
+    const N = this.gridSize;
+    let ix = THREE.MathUtils.clamp(Math.floor(this.worldToIndexFloat(entry.x)), 0, N - 2);
+    let iz = THREE.MathUtils.clamp(Math.floor(this.worldToIndexFloat(entry.z)), 0, N - 2);
+    // The rendered vertices are float32. At a grid line the world-space
+    // estimate can be one cell off and a vertical ray visits only one cell.
+    const pos = this.geometry.attributes.position;
+    if (ix > 0 && entry.x < pos.getX(ix)) ix--;
+    else if (ix < N - 2 && entry.x > pos.getX(ix + 1)) ix++;
+    if (iz > 0 && entry.z < pos.getZ(iz * N)) iz--;
+    else if (iz < N - 2 && entry.z > pos.getZ((iz + 1) * N)) iz++;
+    const stepX = Math.sign(direction.x);
+    const stepZ = Math.sign(direction.z);
+    const invX = 1 / direction.x;
+    const invZ = 1 / direction.z;
+    let startY = entry.y;
+    while (ix >= 0 && ix < N - 1 && iz >= 0 && iz < N - 1) {
+      const i = iz * N + ix;
+      const x0 = pos.getX(i), x1 = pos.getX(i + 1);
+      const z0 = pos.getZ(i), z1 = pos.getZ(i + N);
+      const tx = stepX ? ((stepX > 0 ? x1 : x0) - entry.x) * invX : Infinity;
+      const tz = stepZ ? ((stepZ > 0 ? z1 : z0) - entry.z) * invZ : Infinity;
+      const endY = entry.y + direction.y * Math.min(tx, tz);
+      const a = pos.getY(i), b = pos.getY(i + N), c = pos.getY(i + N + 1), d = pos.getY(i + 1);
+      // Most crossed cells are entirely below the ray.
+      if (Math.min(startY, endY) <= Math.max(a, b, c, d) + PICK_EPSILON &&
+          Math.max(startY, endY) >= Math.min(a, b, c, d) - PICK_EPSILON) {
+        const u = (entry.x - x0) / (x1 - x0), v = (entry.z - z0) / (z1 - z0);
+        const du = direction.x / (x1 - x0), dv = direction.z / (z1 - z0);
+        // PlaneGeometry splits the cell from B to D. Measure each triangle
+        // from the opposite corner so they use the same inclusion test.
+        const t = Math.min(
+          hitTriangle(entry.y, direction.y, u, v, du, dv, a, d - a, b - a),
+          hitTriangle(entry.y, direction.y, 1 - u, 1 - v, -du, -dv, c, b - c, d - c)
+        );
+        if (Number.isFinite(t)) {
+          out.copy(entry).addScaledVector(direction, t);
+          return true;
+        }
+      }
+      startY = endY;
+      if (tx < tz) {
+        ix += stepX;
+      } else if (stepZ) {
+        iz += stepZ;
+      } else {
+        break;
+      }
+    }
+    return false;
   }
 
   public getHeightAt(wx: number, wz: number): number {
@@ -583,45 +697,76 @@ export class SandField {
   }
 
   public markDirty(minX: number, maxX: number, minZ: number, maxZ: number): void {
-    const N = this.gridSize;
-    const x0 = Math.max(0, Math.min(N - 1, minX));
-    const x1 = Math.max(0, Math.min(N - 1, maxX));
-    const z0 = Math.max(0, Math.min(N - 1, minZ));
-    const z1 = Math.max(0, Math.min(N - 1, maxZ));
-
-    if (!this.isDirty) {
-      this.dirtyMinX = x0;
-      this.dirtyMaxX = x1;
-      this.dirtyMinZ = z0;
-      this.dirtyMaxZ = z1;
-      this.isDirty = true;
-    } else {
-      this.dirtyMinX = Math.min(this.dirtyMinX, x0);
-      this.dirtyMaxX = Math.max(this.dirtyMaxX, x1);
-      this.dirtyMinZ = Math.min(this.dirtyMinZ, z0);
-      this.dirtyMaxZ = Math.max(this.dirtyMaxZ, z1);
+    // Include the three-vertex footprint of cavity shading. A channel at one
+    // end of the beach and a breaking wave at the other stay independent.
+    const n = this.tileCount;
+    const x0 = Math.max(0, Math.floor((minX - 3) / TILE));
+    const x1 = Math.min(n - 1, Math.floor((maxX + 3) / TILE));
+    const z0 = Math.max(0, Math.floor((minZ - 3) / TILE));
+    const z1 = Math.min(n - 1, Math.floor((maxZ + 3) / TILE));
+    for (let z = z0; z <= z1; z++) {
+      for (let x = x0; x <= x1; x++) this.dirtyTiles[z * n + x] = 1;
     }
+    this.isDirty = true;
   }
 
-  private markSlumpRegion(minX: number, maxX: number, minZ: number, maxZ: number): void {
-    const N = this.gridSize;
-    const pad = 7;
-    const x0 = Math.max(1, minX - pad);
-    const x1 = Math.min(N - 2, maxX + pad);
-    const z0 = Math.max(1, minZ - pad);
-    const z1 = Math.min(N - 2, maxZ + pad);
-    if (this.slumpMaxX < this.slumpMinX) {
-      this.slumpMinX = x0;
-      this.slumpMaxX = x1;
-      this.slumpMinZ = z0;
-      this.slumpMaxZ = z1;
-    } else {
-      this.slumpMinX = Math.min(this.slumpMinX, x0);
-      this.slumpMaxX = Math.max(this.slumpMaxX, x1);
-      this.slumpMinZ = Math.min(this.slumpMinZ, z0);
-      this.slumpMaxZ = Math.max(this.slumpMaxZ, z1);
+  private markErosion = (x: number, z: number, amount: number): void => {
+    this.markDirty(x - 1, x + 1, z - 1, z + 1);
+    if (amount >= 0) return;
+    // Undercutting a steep bank removes support for the grains above it.
+    // Wake just the lip, leaving distant packed walls and flat seabed alone.
+    const n = this.gridSize, h = this.height, i = z * n + x;
+    const lip = Math.max(h[i - 1], h[i + 1], h[i - n], h[i + n]);
+    if (lip - h[i] > this.cellSize * DAMP_SLOPE) {
+      this.scheduleSettling(x - 2, x + 2, z - 2, z + 2, 6);
     }
-    this.slumpTimer = 0.95;
+  };
+
+  private readonly waterUpdates = {
+    onBedChange: this.markErosion,
+    onWetRow: (z: number) => {
+      // The wetting stencil touches both neighbors of this sand row.
+      this.wetRows[z - 1] = this.wetRows[z] = this.wetRows[z + 1] = 1;
+    },
+  };
+
+  public stepWater(elapsed: number, dt: number, skipTextureUpload = false): number {
+    return this.waterSim.step(
+      elapsed, dt, this.height, this.wetness, this.compaction, this.gridSize,
+      skipTextureUpload, this.waterUpdates
+    ).surge;
+  }
+
+  private scheduleSettling(minX: number, maxX: number, minZ: number, maxZ: number, ticks = BRUSH_SETTLING_TICKS): void {
+    const n = this.tileCount;
+    const pad = ticks === BRUSH_SETTLING_TICKS ? 7 : 0;
+    const x0 = Math.max(0, Math.floor((minX - pad) / TILE));
+    const x1 = Math.min(n - 1, Math.floor((maxX + pad) / TILE));
+    const z0 = Math.max(0, Math.floor((minZ - pad) / TILE));
+    const z1 = Math.min(n - 1, Math.floor((maxZ + pad) / TILE));
+    for (let z = z0; z <= z1; z++) {
+      for (let i = z * n + x0; i <= z * n + x1; i++) {
+        this.settlingTicks[i] = ticks ? Math.max(this.settlingTicks[i], ticks) : 0;
+      }
+    }
+    if (ticks) this.settling = true;
+  }
+
+  private settlePatches(): void {
+    this.settling = false;
+    const n = this.tileCount;
+    for (let z = 0; z < n; z++) {
+      const row = z * n;
+      for (let x = 0; x < n; x++) {
+        if (!this.settlingTicks[row + x]) continue;
+        const x0 = x;
+        do {
+          if (--this.settlingTicks[row + x] > 0) this.settling = true;
+          x++;
+        } while (x < n && this.settlingTicks[row + x]);
+        this.settleRegion(x0 * TILE, x * TILE - 1, z * TILE, (z + 1) * TILE - 1, 1);
+      }
+    }
   }
 
   private getBrushBounds(wx: number, wz: number, radius: number) {
@@ -640,10 +785,15 @@ export class SandField {
   /** Relaxes loose sand & collapses unsupported 2-6 cell thin damp-sand blades/fins into organic shoulders! */
   public relaxSlopes(wx: number, wz: number, radius: number, iterations = 5): void {
     const { minX, maxX, minZ, maxZ } = this.getBrushBounds(wx, wz, radius);
+    this.settleRegion(minX, maxX, minZ, maxZ, iterations);
+    // An explicit settle (e.g. carving the starter moat) consumes queued
+    // slumping in that area. Later mold stamps must keep their packed edges.
+    this.scheduleSettling(minX, maxX, minZ, maxZ, 0);
+  }
+
+  private settleRegion(minX: number, maxX: number, minZ: number, maxZ: number, iterations: number): void {
     const N = this.gridSize;
-    const dryMax = this.cellSize * 0.68;
-    const dampMax = this.cellSize * 1.14;
-    const packedMax = this.cellSize * 3.2;
+    let changed = false;
 
     const x0 = Math.max(4, minX);
     const x1 = Math.min(N - 5, maxX);
@@ -652,49 +802,62 @@ export class SandField {
 
     for (let iter = 0; iter < iterations; iter++) {
       for (let iz = z0; iz <= z1; iz++) {
-        for (let ix = x0; ix <= x1; ix++) {
-          const idx = iz * N + ix;
-          const h = this.height[idx];
-          const w = this.wetness[idx];
-          let c = this.compaction[idx];
-
-          // Multi-scale thin-wall & diagonal shark-fin collapse check (2-cell and 4-cell spans!)
-          const dX2 = Math.min(h - this.height[idx - 2], h - this.height[idx + 2]);
-          const dZ2 = Math.min(h - this.height[idx - N * 2], h - this.height[idx + N * 2]);
-          const dD1 = Math.min(h - this.height[idx - N * 2 - 2], h - this.height[idx + N * 2 + 2]);
-          const dD2 = Math.min(h - this.height[idx - N * 2 + 2], h - this.height[idx + N * 2 - 2]);
-          const dX4 = Math.min(h - this.height[idx - 4], h - this.height[idx + 4]);
-          const dZ4 = Math.min(h - this.height[idx - N * 4], h - this.height[idx + N * 4]);
-          if (
-            dX2 > 0.14 ||
-            dZ2 > 0.14 ||
-            dD1 > 0.15 ||
-            dD2 > 0.15 ||
-            dX4 > 0.34 ||
-            dZ4 > 0.34
-          ) {
-            c = Math.min(c, 0.10);
-            this.compaction[idx] = c;
-          }
-
-          const baseMax = THREE.MathUtils.lerp(dryMax, dampMax, w);
-          const maxDiff = THREE.MathUtils.lerp(baseMax, packedMax, c * Math.min(1, w * 1.4));
-
-          const neighbors = [idx - 1, idx + 1, idx - N, idx + N];
-          for (let k = 0; k < 4; k++) {
-            const nIdx = neighbors[k];
-            const diff = h - this.height[nIdx];
-            if (diff > maxDiff) {
-              const transfer = (diff - maxDiff) * 0.32;
-              this.height[idx] -= transfer;
-              this.height[nIdx] += transfer;
-            }
-          }
-        }
+        if (this.settleRow(iz * N + x0, iz * N + x1)) changed = true;
       }
     }
+    if (!changed) return;
     this.waterSim.syncBedFromSand(this.height, N, minX - 2, maxX + 2, minZ - 2, maxZ + 2);
     this.markDirty(minX - 2, maxX + 2, minZ - 2, maxZ + 2);
+  }
+
+  private settleRow(start: number, end: number): boolean {
+    const { gridSize: n, height, wetness, compaction, detail, neighborOffsets: offsets, cellSize } = this;
+    let changed = false;
+    for (let i = start; i <= end; i++) {
+      const h = height[i], w = wetness[i];
+      let c = compaction[i];
+      // Thin ridges lose their packed strength when unsupported on both sides.
+      if (c > 0.101 && (
+        (h - height[i - 2] > 0.14 && h - height[i + 2] > 0.14) ||
+        (h - height[i - 2 * n] > 0.14 && h - height[i + 2 * n] > 0.14) ||
+        (h - height[i - 2 * n - 2] > 0.15 && h - height[i + 2 * n + 2] > 0.15) ||
+        (h - height[i - 2 * n + 2] > 0.15 && h - height[i + 2 * n - 2] > 0.15) ||
+        (h - height[i - 4] > 0.34 && h - height[i + 4] > 0.34) ||
+        (h - height[i - 4 * n] > 0.34 && h - height[i + 4 * n] > 0.34)
+      )) {
+        compaction[i] = c = 0.1;
+        changed = true;
+      }
+
+      const loose = THREE.MathUtils.lerp(0.68, DAMP_SLOPE, w);
+      const maxDiff = cellSize * THREE.MathUtils.lerp(loose, 3.2, c * Math.min(1, w * 1.4));
+      // Slip down the steepest of eight slopes. Count the longer diagonal
+      // distance and move a single share, even at a narrow isolated peak.
+      let steepest = maxDiff;
+      let downhill = i;
+      for (let k = 0; k < offsets.length; k++) {
+        const j = i + offsets[k];
+        const slope = (h - height[j]) * (k < 4 ? 1 : Math.SQRT1_2);
+        if (slope > steepest) {
+          steepest = slope;
+          downhill = j;
+        }
+      }
+      if (steepest - maxDiff > 1e-6) {
+        changed = true;
+        const transfer = (steepest - maxDiff) * 0.4;
+        height[i] -= transfer;
+        height[downhill] += transfer;
+        // The surface fields describe the top two centimetres. Sliding
+        // grains carry moisture, lose packing and bury old tool marks.
+        const cover = Math.min(1, transfer / 0.02);
+        wetness[downhill] += (w - wetness[downhill]) * cover;
+        compaction[downhill] += (Math.min(c, 0.1) - compaction[downhill]) * cover;
+        detail[downhill] *= 1 - cover;
+        detail[i] *= 1 - cover;
+      }
+    }
+    return changed;
   }
 
   public pourSand(wx: number, wz: number, radius: number, strength: number, dt: number): void {
@@ -708,10 +871,10 @@ export class SandField {
       for (let ix = minX; ix <= maxX; ix++) {
         const x = this.indexToWorld(ix);
         const dx = x - wx;
-        const dist = Math.hypot(dx, dz) * invR;
-        if (dist >= 1) continue;
+        const dist2 = (dx * dx + dz * dz) * invR * invR;
+        if (dist2 >= 1) continue;
 
-        const falloff = Math.pow(1 - dist * dist, 1.55);
+        const falloff = Math.pow(1 - dist2, 1.55);
         const idx = iz * N + ix;
         const micro = 0.93 + 0.14 * Math.sin(x * 8.1 + z * 6.9);
         const cap = this.baseHeight[idx] + 2.65;
@@ -725,7 +888,7 @@ export class SandField {
 
     this.waterSim.syncBedFromSand(this.height, N, minX, maxX, minZ, maxZ);
     this.markDirty(minX, maxX, minZ, maxZ);
-    this.markSlumpRegion(minX, maxX, minZ, maxZ);
+    this.scheduleSettling(minX, maxX, minZ, maxZ);
   }
 
   public digSand(wx: number, wz: number, radius: number, strength: number, dt: number): void {
@@ -739,7 +902,7 @@ export class SandField {
       for (let ix = minX; ix <= maxX; ix++) {
         const x = this.indexToWorld(ix);
         const dx = x - wx;
-        const d = Math.hypot(dx, dz);
+        const d = Math.sqrt(dx * dx + dz * dz);
         if (d >= outerRadius) continue;
 
         const idx = iz * N + ix;
@@ -771,7 +934,7 @@ export class SandField {
 
     this.waterSim.syncBedFromSand(this.height, N, minX, maxX, minZ, maxZ);
     this.markDirty(minX, maxX, minZ, maxZ);
-    this.markSlumpRegion(minX, maxX, minZ, maxZ);
+    this.scheduleSettling(minX, maxX, minZ, maxZ);
   }
 
   /** Pours real physical water into the coupled shallow-water fluid simulation! */
@@ -781,6 +944,7 @@ export class SandField {
 
     // Immediate surface wetting where droplets splash
     const { minX, maxX, minZ, maxZ } = this.getBrushBounds(wx, wz, radius * 0.9);
+    this.wetRows.fill(1, minZ, maxZ + 1);
     const N = this.gridSize;
     const invR = 1 / (radius * 0.9);
     for (let iz = minZ; iz <= maxZ; iz++) {
@@ -789,49 +953,26 @@ export class SandField {
       for (let ix = minX; ix <= maxX; ix++) {
         const x = this.indexToWorld(ix);
         const dx = x - wx;
-        const dist = Math.hypot(dx, dz) * invR;
-        if (dist >= 1) continue;
-        const falloff = 1 - dist * dist;
+        const dist2 = (dx * dx + dz * dz) * invR * invR;
+        if (dist2 >= 1) continue;
+        const falloff = 1 - dist2;
         const idx = iz * N + ix;
         this.wetness[idx] = Math.min(1.0, this.wetness[idx] + falloff * dt * 3.2);
       }
     }
-    this.markDirty(minX, maxX, minZ, maxZ);
   }
 
-  public rakeSand(wx: number, wz: number, dirX: number, dirZ: number, radius: number, dt: number): void {
-    const { minX, maxX, minZ, maxZ } = this.getBrushBounds(wx, wz, radius);
-    const N = this.gridSize;
-    const invR = 1 / radius;
-    const perpX = -dirZ;
-    const perpZ = dirX;
-    const teethFreq = (Math.PI * 2 * 5.0) / (radius * 2);
-
-    for (let iz = minZ; iz <= maxZ; iz++) {
-      const z = this.indexToWorld(iz);
-      const dz = z - wz;
-      for (let ix = minX; ix <= maxX; ix++) {
-        const x = this.indexToWorld(ix);
-        const dx = x - wx;
-        const dist = Math.hypot(dx, dz) * invR;
-        if (dist >= 1) continue;
-
-        const falloff = Math.pow(1 - dist * dist, 1.15);
-        const lateral = dx * perpX + dz * perpZ;
-        const wave = Math.cos(lateral * teethFreq);
-        const idx = iz * N + ix;
-
-        const avg =
-          (this.height[idx - 1] + this.height[idx + 1] + this.height[idx - N] + this.height[idx + N]) *
-          0.25;
-        const target = THREE.MathUtils.lerp(this.height[idx], avg, 0.24) + wave * 0.055 * falloff;
-        this.height[idx] = THREE.MathUtils.lerp(this.height[idx], target, Math.min(1, dt * 14));
-        this.detail[idx] = THREE.MathUtils.lerp(this.detail[idx], wave * 0.78, falloff * Math.min(1, dt * 16));
-      }
-    }
-
-    this.waterSim.syncBedFromSand(this.height, N, minX, maxX, minZ, maxZ);
+  public rakeSand(wx: number, wz: number, dirX: number, dirZ: number, radius: number, distance: number): void {
+    if (distance <= 0) return;
+    const { minX, maxX, minZ, maxZ } = sweepRake(this, wx, wz, dirX, dirZ, radius, distance);
+    this.waterSim.syncBedFromSand(this.height, this.gridSize, minX, maxX, minZ, maxZ);
     this.markDirty(minX, maxX, minZ, maxZ);
+    this.scheduleSettling(minX, maxX, minZ, maxZ, 6);
+  }
+
+  private getBrushScratch(size: number): Float32Array {
+    if (this.brushScratch.length < size) this.brushScratch = new Float32Array(size);
+    return this.brushScratch;
   }
 
   public smoothSand(wx: number, wz: number, radius: number, dt: number): void {
@@ -839,7 +980,7 @@ export class SandField {
     const N = this.gridSize;
     const invR = 1 / radius;
     const w = maxX - minX + 1;
-    const copy = new Float32Array(w * (maxZ - minZ + 1));
+    const copy = this.getBrushScratch(w * (maxZ - minZ + 1));
 
     for (let iz = minZ; iz <= maxZ; iz++) {
       for (let ix = minX; ix <= maxX; ix++) {
@@ -858,9 +999,9 @@ export class SandField {
       const z = this.indexToWorld(iz);
       for (let ix = minX; ix <= maxX; ix++) {
         const x = this.indexToWorld(ix);
-        const dist = Math.hypot(x - wx, z - wz) * invR;
-        if (dist >= 1) continue;
-        const falloff = (1 - dist * dist) * Math.min(1, dt * 12);
+        const dist2 = ((x - wx) ** 2 + (z - wz) ** 2) * invR * invR;
+        if (dist2 >= 1) continue;
+        const falloff = (1 - dist2) * Math.min(1, dt * 12);
         const idx = iz * N + ix;
         this.height[idx] = THREE.MathUtils.lerp(
           this.height[idx],
@@ -876,325 +1017,41 @@ export class SandField {
     this.markDirty(minX, maxX, minZ, maxZ);
   }
 
-  /**
-   * 100% REAL MODIFIABLE SANDCASTLE MOLDS!
-   * Sculpts crisp, architectural, hand-packed wet-sand structures DIRECTLY into the 361x361 SandField!
-   * Every merlon, turret, archway, pyramid step, and turtle scute is real deformable sand!
-   */
-  public stampMold(
-    wx: number,
-    wz: number,
-    moldId: MoldId,
-    rotationY: number
-  ): { baseY: number; topY: number } {
+  public prepareMold(wx: number, wz: number, moldId: MoldId, rotationY: number): MoldShape {
+    const { radius } = MOLD_DIMENSIONS[moldId];
+    const bounds = this.getBrushBounds(wx, wz, radius + 0.35);
+    return createMoldShape(wx, wz, moldId, rotationY, bounds, this.halfSize, this.cellSize);
+  }
+
+  public stampMold(wx: number, wz: number, moldId: MoldId, rotationY: number): { baseY: number; topY: number } {
+    return this.applyMold(this.prepareMold(wx, wz, moldId, rotationY));
+  }
+
+  public applyMold(shape: MoldShape): { baseY: number; topY: number } {
+    shape.prepare(1);
+    const { wx, wz, moldId, bounds, samples } = shape;
+    const { minX, maxX, minZ, maxZ } = bounds;
+    const { peakH } = MOLD_DIMENSIONS[moldId];
     const naturalY = Math.max(0.24, this.getBaseHeightAt(wx, wz));
-    const localY = this.getHeightAt(wx, wz);
-    // Anchor gracefully to local ground so you can build on dunes/terraces without infinite skyscraper stacking
-    const baseY = Math.min(naturalY + 0.55, Math.max(naturalY - 0.18, localY));
-
-    const cosR = Math.cos(-rotationY);
-    const sinR = Math.sin(-rotationY);
-
-    let radius = 1.65;
-    let peakH = 1.32;
-    if (moldId === 'keep') {
-      radius = 2.45;
-      peakH = 1.92;
-    } else if (moldId === 'wall') {
-      radius = 2.35;
-      peakH = 0.94;
-    } else if (moldId === 'pyramid') {
-      radius = 2.25;
-      peakH = 1.42;
-    } else if (moldId === 'turtle') {
-      radius = 2.15;
-      peakH = 0.72;
-    }
-
-    const { minX, maxX, minZ, maxZ } = this.getBrushBounds(wx, wz, radius + 0.35);
+    const baseY = THREE.MathUtils.clamp(this.getHeightAt(wx, wz), naturalY - 0.18, naturalY + 0.55);
+    const targetWet = moldId === 'turtle' ? 0.42 : 0.62;
     const N = this.gridSize;
-
-    // Helper: GLSL-style smoothstep supporting both ascending (edge0 < edge1) and descending (edge0 > edge1) edges!
-    const smooth = (edge0: number, edge1: number, x: number): number => {
-      const t = THREE.MathUtils.clamp((x - edge0) / (edge1 - edge0), 0, 1);
-      return t * t * (3 - 2 * t);
-    };
-
-    // Helper: crisp battered cylinder tower with bold iconic crenellations & deeply recessed courtyard!
-    const evalTower = (
-      tx: number,
-      tz: number,
-      botR: number,
-      topR: number,
-      h: number,
-      merlons: number,
-      merlonH: number,
-      flutes = 0
-    ): { h: number; det: number; w: number } => {
-      const r = Math.hypot(tx, tz);
-      const skirtR = botR * 1.26;
-      if (r >= skirtR) return { h: 0, det: 0, w: 0 };
-
-      const ang = Math.atan2(tz, tx);
-      const fluteOff = flutes > 0 ? Math.sin(ang * flutes) * 0.018 : 0;
-      const effR = r + fluteOff;
-
-      // Steep tapered hand-packed damp-sand shaft reaching full height cleanly at topR!
-      const shaft = smooth(botR * 1.08, topR * 0.96, effR) * h;
-      const skirt = smooth(skirtR, botR * 0.92, r) * (h * 0.1);
-      let outH = Math.max(shaft, skirt);
-      let det = 0;
-
-      // Wide parapet ring with broad, chunky, flat-topped rounded beach-bucket merlons (ZERO spiky teeth!)
-      if (r < topR * 1.05) {
-        const rimRing = smooth(topR * 1.05, topR * 0.88, r) * smooth(topR * 0.50, topR * 0.68, r);
-        const merlonWave = Math.cos(ang * merlons);
-        // Broad flat-topped battlements spanning ~55% of each cycle so tops are chunky damp sand blocks, never spikes!
-        const merlonMask = smooth(-0.18, 0.16, merlonWave);
-        outH += rimRing * (merlonH * 0.18 + merlonMask * merlonH);
-        det += rimRing * (merlonMask * 0.32 - 0.14);
-
-        // Clean sunken courtyard floor inside the battlement parapet
-        const innerMask = smooth(topR * 0.58, topR * 0.40, r);
-        outH -= innerMask * 0.13;
-        det -= innerMask * 0.20;
-      }
-
-      const blendW = smooth(skirtR, botR * 0.92, r);
-      return { h: outH, det, w: blendW };
-    };
-
-    for (let iz = minZ; iz <= maxZ; iz++) {
-      const z = this.indexToWorld(iz);
-      const dz = z - wz;
-      for (let ix = minX; ix <= maxX; ix++) {
-        const x = this.indexToWorld(ix);
-        const dx = x - wx;
-        const lx = dx * cosR - dz * sinR;
-        const lz = dx * sinR + dz * cosR;
-
-        // Subtle organic damp-sand hand-molded micro-imperfection
-        const crumble =
-          Math.sin(x * 11.4 + z * 9.8) * 0.009 +
-          Math.cos(x * 19.7 - z * 17.3) * 0.005;
-
-        let shapeH = 0;
-        let det = 0;
-        let blendWeight = 0;
-
-        if (moldId === 'tower') {
-          const t = evalTower(lx, lz, 1.08, 0.90, 1.12, 6, 0.19, 10);
-          shapeH = t.h;
-          det = t.det;
-          blendWeight = t.w;
-
-          // Carved arched doorway indentation on front face (+Z)!
-          if (lz > 0.56 && lz < 1.16 && Math.abs(lx) < 0.30) {
-            const archW = 1.0 - Math.pow(lx / 0.30, 2);
-            const doorCarve = smooth(0.56, 0.94, lz) * archW;
-            shapeH = Math.max(0.08, shapeH - doorCarve * 0.56);
-            det -= doorCarve * 0.82;
-          }
-        } else if (moldId === 'keep') {
-          // Battered square fortress keep core
-          const ax = Math.abs(lx);
-          const az = Math.abs(lz);
-          const boxD = Math.max(ax, az);
-          if (boxD < 1.88) {
-            const wallH = smooth(1.56, 1.26, boxD) * 1.12;
-            const skirt = smooth(1.88, 1.40, boxD) * 0.12;
-            let kH = Math.max(wallH, skirt);
-            let kDet = 0;
-
-            // Broad curtain wall battlements around keep perimeter!
-            if (boxD > 0.92 && boxD < 1.34) {
-              const along = ax > az ? lz : lx;
-              const mWave = smooth(-0.15, 0.18, Math.cos(along * 7.5));
-              const rim = smooth(1.34, 1.18, boxD) * smooth(0.92, 1.06, boxD);
-              kH += rim * (0.04 + mWave * 0.17);
-              kDet += rim * (mWave * 0.28 - 0.12);
-            } else if (boxD <= 0.92) {
-              kH -= smooth(0.92, 0.72, boxD) * 0.12;
-            }
-
-            shapeH = kH;
-            det = kDet;
-            blendWeight = smooth(1.88, 1.42, boxD);
-          }
-
-          // 4 tall chunky crenellated corner turrets (4 broad merlons each -> zero spikes!)
-          const corners: [number, number][] = [
-            [-1.18, -1.18],
-            [1.18, -1.18],
-            [-1.18, 1.18],
-            [1.18, 1.18],
-          ];
-          for (const [cx, cz] of corners) {
-            const ct = evalTower(lx - cx, lz - cz, 0.60, 0.49, 1.42, 4, 0.16, 0);
-            if (ct.h > shapeH) {
-              shapeH = ct.h;
-              det = ct.det;
-            }
-            blendWeight = Math.max(blendWeight, ct.w);
-          }
-
-          // Majestic central citadel tower rising cleanly from the keep roof!
-          const center = evalTower(lx, lz, 0.76, 0.63, 1.82, 5, 0.19, 8);
-          if (center.h > shapeH) {
-            shapeH = center.h;
-            det = center.det;
-          }
-          blendWeight = Math.max(blendWeight, center.w);
-
-          // Grand carved arched front gateway + threshold steps (+Z)!
-          if (lz > 0.90 && lz < 1.62 && Math.abs(lx) < 0.38) {
-            const archW = 1.0 - Math.pow(lx / 0.38, 2);
-            const gateMask = smooth(0.90, 1.28, lz) * archW;
-            shapeH = Math.max(0.12, shapeH - gateMask * 0.60);
-            det -= gateMask * 0.85;
-          }
-        } else if (moldId === 'wall') {
-          const ax = Math.abs(lx);
-          const az = Math.abs(lz);
-          if (ax < 2.02 && az < 0.88) {
-            const mx = smooth(1.78, 1.54, ax);
-            const mz = smooth(0.62, 0.42, az);
-            const skirt = smooth(2.02, 1.6, ax) * smooth(0.88, 0.5, az) * 0.12;
-            shapeH = Math.max(mx * mz * 0.76, skirt);
-            if (ax < 1.62 && az > 0.16 && az < 0.48) {
-              const merl = smooth(-0.18, 0.18, Math.cos(lx * 8.6));
-              const edge = smooth(0.48, 0.35, az) * smooth(0.16, 0.26, az);
-              shapeH += edge * (0.04 + merl * 0.18);
-              det += edge * (merl * 0.28 - 0.10);
-            } else if (ax < 1.5 && az <= 0.16) {
-              shapeH -= 0.08;
-              det -= 0.14;
-            }
-            blendWeight = smooth(2.02, 1.62, ax) * smooth(0.88, 0.54, az);
-          }
-        } else if (moldId === 'pyramid') {
-          const box = Math.max(Math.abs(lx), Math.abs(lz));
-          if (box < 2.0) {
-            // 4 clean softly-chamfered concentric stepped wet-sand ziggurat tiers (zero diagonal aliasing!)
-            const t1 = smooth(1.74, 1.50, box) * 0.33;
-            const t2 = smooth(1.34, 1.12, box) * 0.33;
-            const t3 = smooth(0.93, 0.73, box) * 0.33;
-            const t4 = smooth(0.52, 0.34, box) * 0.31;
-            const skirt = smooth(2.0, 1.62, box) * 0.08;
-            shapeH = Math.max(skirt, t1 + t2 + t3 + t4);
-
-            // Bold framed central front temple staircase with crisp stepped treads (+Z)!
-            if (lz > 0.18 && lz < 1.78 && Math.abs(lx) < 0.42) {
-              const rampU = THREE.MathUtils.clamp((1.76 - lz) / 1.54, 0, 1);
-              const stepIdx = Math.floor(rampU * 8);
-              const stepFrac = rampU * 8 - stepIdx;
-              const stairH = ((stepIdx + smooth(0.0, 0.28, stepFrac)) / 8) * 1.28 + 0.04;
-              const cheek = smooth(0.42, 0.34, Math.abs(lx)) * smooth(0.24, 0.30, Math.abs(lx)) * 0.10;
-              const treadEdge = smooth(0.36, 0.28, Math.abs(lx));
-              shapeH = Math.max(shapeH, stairH * treadEdge + cheek);
-              det += treadEdge * (stepFrac < 0.22 ? -0.32 : 0.22) + cheek * 1.4;
-            }
-            blendWeight = smooth(2.0, 1.64, box);
-          }
-        } else if (moldId === 'turtle') {
-          // Unmistakable sculpted damp-sand Sea Turtle with deeply carved hexagonal carapace plates!
-          const shellR = Math.hypot(lx / 1.06, lz / 1.24);
-          if (shellR < 1.22) {
-            const dome = shellR < 1.0 ? Math.sqrt(Math.max(0, 1 - shellR * shellR)) * 0.62 + 0.08 : 0;
-            // Rolled outer carapace collar rim
-            const collar = smooth(1.16, 0.94, shellR) * smooth(0.76, 0.92, shellR) * 0.14;
-            let tH = Math.max(dome, collar);
-            let tDet = 0;
-
-            // 7 raised hexagonal carapace scutes with crisp shadow grooves between them!
-            if (shellR < 0.92) {
-              const scuteCenters: [number, number, number][] = [
-                [0, 0.0, 0.36],
-                [0, 0.56, 0.30],
-                [0, -0.56, 0.30],
-                [-0.49, 0.28, 0.27],
-                [0.49, 0.28, 0.27],
-                [-0.49, -0.32, 0.27],
-                [0.49, -0.32, 0.27],
-              ];
-              let bestScute = 0;
-              for (const [sx, sz, sr] of scuteCenters) {
-                const dxS = Math.abs(lx - sx);
-                const dzS = Math.abs(lz - sz);
-                const hexD = Math.max(dxS * 0.866 + dzS * 0.5, dzS) / sr;
-                const plate = smooth(0.98, 0.72, hexD);
-                if (plate > bestScute) bestScute = plate;
-              }
-              tH += bestScute * 0.11 - (1 - bestScute) * 0.036;
-              tDet += bestScute * 0.34 - (1 - bestScute) * 0.38;
-            }
-
-            shapeH = tH;
-            det = tDet;
-            blendWeight = smooth(1.22, 0.94, shellR);
-          }
-
-          // Raised sculpted turtle head extending cleanly forward (+Z)
-          const headD = Math.hypot(lx / 0.38, (lz - 1.38) / 0.46);
-          if (headD < 1.12) {
-            const hh = smooth(1.12, 0.25, headD) * 0.46;
-            if (hh > shapeH) {
-              shapeH = hh;
-              det = 0.18;
-            }
-            blendWeight = Math.max(blendWeight, smooth(1.12, 0.78, headD));
-          }
-
-          // 4 prominent sculpted swimming flippers!
-          const flippers: [number, number, number, number, number][] = [
-            [-1.16, 0.54, 0.68, 0.32, 0.44],
-            [1.16, 0.54, 0.68, 0.32, -0.44],
-            [-0.92, -0.92, 0.52, 0.27, -0.52],
-            [0.92, -0.92, 0.52, 0.27, 0.52],
-          ];
-          for (const [fx, fz, rx, rz, ang] of flippers) {
-            const c = Math.cos(ang);
-            const s = Math.sin(ang);
-            const plx = (lx - fx) * c - (lz - fz) * s;
-            const plz = (lx - fx) * s + (lz - fz) * c;
-            const fd = Math.hypot(plx / rx, plz / rz);
-            if (fd < 1.15) {
-              const fh = smooth(1.15, 0.22, fd) * 0.28;
-              if (fh > shapeH) {
-                shapeH = fh;
-                det = 0.14;
-              }
-              blendWeight = Math.max(blendWeight, smooth(1.15, 0.78, fd));
-            }
-          }
-
-          // Cute rear tail (-Z)
-          const tailD = Math.hypot(lx / 0.18, (lz + 1.32) / 0.34);
-          if (tailD < 1.05) {
-            const th = smooth(1.05, 0.2, tailD) * 0.22;
-            if (th > shapeH) shapeH = th;
-            blendWeight = Math.max(blendWeight, smooth(1.05, 0.72, tailD));
-          }
-        }
-
-        if (blendWeight > 0.004) {
-          const idx = iz * N + ix;
-          const targetY = baseY + shapeH + crumble * blendWeight;
-          const hardCap = this.baseHeight[idx] + 2.35;
-          // Blend cleanly onto beach ground (replacing lower sand cleanly so molds stay crisp!)
-          const blendedY = THREE.MathUtils.lerp(this.height[idx], targetY, blendWeight);
-          this.height[idx] = Math.min(hardCap, Math.max(blendedY, targetY * blendWeight + this.height[idx] * (1 - blendWeight)));
-          // Packed damp castle sand holds crisp ~75° walls until dug, smoothed, or flooded!
-          this.compaction[idx] = Math.max(this.compaction[idx], 0.96 * blendWeight);
-          const targetWet = moldId === 'turtle' ? 0.42 : 0.62;
-          this.wetness[idx] = THREE.MathUtils.lerp(this.wetness[idx], Math.max(this.wetness[idx], targetWet), blendWeight);
-          this.detail[idx] = THREE.MathUtils.lerp(this.detail[idx], det, blendWeight * 0.92);
-        }
+    let sample = 0;
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++, sample += 3) {
+        const weight = samples[sample + 1];
+        if (!weight) continue;
+        const i = z * N + x;
+        const target = baseY + samples[sample];
+        this.height[i] = Math.min(this.baseHeight[i] + 2.35, THREE.MathUtils.lerp(this.height[i], target, weight));
+        this.compaction[i] = Math.max(this.compaction[i], 0.96 * weight);
+        this.wetness[i] += Math.max(0, targetWet - this.wetness[i]) * weight;
+        this.detail[i] = THREE.MathUtils.lerp(this.detail[i], samples[sample + 2], weight * 0.92);
       }
     }
 
     // Soft 1-pass damp-sand bevel polish removes any single-vertex spiky tips while preserving crisp architecture!
-    const tmpH = new Float32Array((maxX - minX + 1) * (maxZ - minZ + 1));
+    const tmpH = this.getBrushScratch((maxX - minX + 1) * (maxZ - minZ + 1));
     const bw = maxX - minX + 1;
     for (let iz = minZ; iz <= maxZ; iz++) {
       for (let ix = minX; ix <= maxX; ix++) {
@@ -1213,6 +1070,7 @@ export class SandField {
 
     this.waterSim.syncBedFromSand(this.height, N, minX, maxX, minZ, maxZ);
     this.markDirty(minX, maxX, minZ, maxZ);
+    this.scheduleSettling(minX, maxX, minZ, maxZ, 0);
     return { baseY, topY: baseY + peakH };
   }
 
@@ -1221,168 +1079,153 @@ export class SandField {
     this.shaderUniforms.uSunDir.value.copy(sunDir);
     this.shaderUniforms.uBiolum.value = biolum;
 
-    // Granular angle-of-repose slumping + multi-cell thin-wall & diagonal shark-fin collapse!
-    if (this.slumpTimer > 0 && this.slumpMaxX >= this.slumpMinX) {
-      this.slumpTimer -= dt;
-      const N = this.gridSize;
-      const dryMaxDiff = this.cellSize * 0.68;
-      const wetMaxDiff = this.cellSize * 1.14;
-      const packedMaxDiff = this.cellSize * 3.2;
-
-      const x0 = Math.max(4, this.slumpMinX);
-      const x1 = Math.min(N - 5, this.slumpMaxX);
-      const z0 = Math.max(4, this.slumpMinZ);
-      const z1 = Math.min(N - 5, this.slumpMaxZ);
-
-      for (let iz = z0; iz <= z1; iz++) {
-        for (let ix = x0; ix <= x1; ix++) {
-          const idx = iz * N + ix;
-          const h = this.height[idx];
-          const w = this.wetness[idx];
-          let c = this.compaction[idx];
-
-          // Real physics: thin 2-to-6-cell vertical blades & diagonal ridges collapse into rounded shoulders!
-          const dX2 = Math.min(h - this.height[idx - 2], h - this.height[idx + 2]);
-          const dZ2 = Math.min(h - this.height[idx - N * 2], h - this.height[idx + N * 2]);
-          const dD1 = Math.min(h - this.height[idx - N * 2 - 2], h - this.height[idx + N * 2 + 2]);
-          const dD2 = Math.min(h - this.height[idx - N * 2 + 2], h - this.height[idx + N * 2 - 2]);
-          const dX4 = Math.min(h - this.height[idx - 4], h - this.height[idx + 4]);
-          const dZ4 = Math.min(h - this.height[idx - N * 4], h - this.height[idx + N * 4]);
-          if (dX2 > 0.14 || dZ2 > 0.14 || dD1 > 0.15 || dD2 > 0.15 || dX4 > 0.34 || dZ4 > 0.34) {
-            c = Math.min(c, 0.10);
-            this.compaction[idx] = c;
-          }
-
-          const looseMax = THREE.MathUtils.lerp(dryMaxDiff, wetMaxDiff, w);
-          const maxDiff = THREE.MathUtils.lerp(looseMax, packedMaxDiff, c * Math.min(1, w * 1.4));
-
-          const neighbors = [idx - 1, idx + 1, idx - N, idx + N];
-          for (let k = 0; k < 4; k++) {
-            const nIdx = neighbors[k];
-            const diff = h - this.height[nIdx];
-            if (diff > maxDiff) {
-              const transfer = (diff - maxDiff) * 0.30;
-              this.height[idx] -= transfer;
-              this.height[nIdx] += transfer;
-            }
-          }
-        }
-      }
-      this.waterSim.syncBedFromSand(
-        this.height,
-        N,
-        this.slumpMinX - 1,
-        this.slumpMaxX + 1,
-        this.slumpMinZ - 1,
-        this.slumpMaxZ + 1
-      );
-      this.markDirty(this.slumpMinX - 1, this.slumpMaxX + 1, this.slumpMinZ - 1, this.slumpMaxZ + 1);
-      if (this.slumpTimer <= 0) {
-        this.slumpMaxX = -1;
-      }
-    }
-
-    // Gentle sunlit evaporation on dry-exposed upper beach sand
+    // Advance granular motion and drying at 60 Hz. Deriving a row from
+    // wall time can skip half the beach on a 30 Hz display.
     const N = this.gridSize;
     const stride = 12;
-    const phase = Math.floor(elapsed * 60) % stride;
-    let evapChanged = false;
-    let evMinZ = N;
-    let evMaxZ = 0;
-    for (let iz = phase; iz < N; iz += stride) {
-      for (let ix = 0; ix < N; ix++) {
-        const idx = iz * N + ix;
-        if (this.wetness[idx] > 0.004) {
-          const fz = Math.min(this.waterSim.gridSize - 1, iz >> 1);
-          const fx = Math.min(this.waterSim.gridSize - 1, ix >> 1);
-          const waterD = this.waterSim.depth[fz * this.waterSim.gridSize + fx];
-          if (waterD < 0.002 && this.height[idx] > this.seaLevel + 0.16) {
-            // Packed castles dry slowly so they stay crisp & warm while stray wet splashes dry gently
-            const rate = this.compaction[idx] > 0.6 ? 0.003 : 0.011;
-            this.wetness[idx] = Math.max(0, this.wetness[idx] - dt * rate * stride);
-            evapChanged = true;
-            if (iz < evMinZ) evMinZ = iz;
-            if (iz > evMaxZ) evMaxZ = iz;
+    const wet = this.wetness;
+    this.simulationRemainder += Math.min(dt, 0.05);
+    const ticks = Math.floor(this.simulationRemainder * 60 + 1e-8);
+    this.simulationRemainder -= ticks / 60;
+    for (let tick = 0; tick < ticks; tick++) {
+      if (this.settling) this.settlePatches();
+      for (let z = this.dryingPhase; z < N; z += stride) {
+        this.wetRows[z] = 1;
+        if (z + 1 < N) this.wetRows[z + 1] = 1;
+        const waterRow = (z >> 1) * this.waterSim.gridSize;
+        for (let x = 0; x < N; x++) {
+          const i = z * N + x;
+          // Capillary spread. Exchange moisture across each shared edge
+          // once per cycle. Steep cuts separate the surface layers.
+          if (x + 1 < N) this.wick(i, i + 1);
+          if (z + 1 < N) this.wick(i, i + N);
+          if (wet[i] <= 0 || this.height[i] <= this.seaLevel + 0.16) continue;
+          if (this.waterSim.depth[waterRow + (x >> 1)] < 0.002) {
+            const rate = this.compaction[i] > 0.6 ? 0.003 : 0.011;
+            wet[i] = Math.max(0, wet[i] - rate * stride / 60);
           }
         }
       }
+      this.dryingPhase = (this.dryingPhase + 1) % stride;
     }
-    if (evapChanged && evMinZ <= evMaxZ) {
-      this.markDirty(0, N - 1, evMinZ, evMaxZ);
+
+    // Sculpting and slumps already update the material in syncRegion.
+    // Only wetting, drying and wicking can change moisture independently.
+    let changed = false;
+    const bytes = this.surfaceBytes;
+    for (let z = 0; z < N; z++) {
+      if (!this.wetRows[z]) continue;
+      this.wetRows[z] = 0;
+      const end = (z + 1) * N;
+      for (let i = z * N; i < end; i++) {
+        const w = (wet[i] * 255 + 0.5) | 0;
+        if (bytes[4 * i] !== w) {
+          bytes[4 * i] = w;
+          changed = true;
+        }
+      }
     }
+    if (changed) this.surfaceTexture.needsUpdate = true;
 
     if (this.isDirty) {
       this.syncGeometry(false);
     }
+    this.prepareUndo();
+  }
+
+  private wick(i: number, j: number): void {
+    const wet = this.wetness;
+    const gradient = wet[i] - wet[j];
+    if (Math.abs(gradient) < 0.01) return;
+    const slope = (this.height[i] - this.height[j]) / this.cellSize;
+    const transfer = 0.045 * gradient / (1 + slope * slope);
+    wet[i] -= transfer;
+    wet[j] += transfer;
   }
 
   public syncGeometry(fullNormals: boolean): void {
     const N = this.gridSize;
     const posAttr = this.geometry.attributes.position as THREE.BufferAttribute;
     const normAttr = this.geometry.attributes.normal as THREE.BufferAttribute;
-    const posArr = posAttr.array as Float32Array;
-    const normArr = normAttr.array as Float32Array;
-
-    const x0 = fullNormals ? 0 : Math.max(0, this.dirtyMinX - 2);
-    const x1 = fullNormals ? N - 1 : Math.min(N - 1, this.dirtyMaxX + 2);
-    const z0 = fullNormals ? 0 : Math.max(0, this.dirtyMinZ - 2);
-    const z1 = fullNormals ? N - 1 : Math.min(N - 1, this.dirtyMaxZ + 2);
-
-    const inv2Cell = 1.0 / (2.0 * this.cellSize);
-    const toHalf = THREE.DataUtils.toHalfFloat;
-    const tHalf = this.terrainHalfData;
-
-    for (let iz = z0; iz <= z1; iz++) {
-      const zm = Math.max(0, iz - 1);
-      const zp = Math.min(N - 1, iz + 1);
-      const zm3 = Math.max(0, iz - 3);
-      const zp3 = Math.min(N - 1, iz + 3);
-      for (let ix = x0; ix <= x1; ix++) {
-        const xm = Math.max(0, ix - 1);
-        const xp = Math.min(N - 1, ix + 1);
-        const xm3 = Math.max(0, ix - 3);
-        const xp3 = Math.min(N - 1, ix + 3);
-
-        const idx = iz * N + ix;
-        const h = this.height[idx];
-        posArr[idx * 3 + 1] = h;
-
-        const dhdx = (this.height[iz * N + xp] - this.height[iz * N + xm]) * inv2Cell;
-        const dhdz = (this.height[zp * N + ix] - this.height[zm * N + ix]) * inv2Cell;
-        const invLen = 1.0 / Math.sqrt(dhdx * dhdx + 1.0 + dhdz * dhdz);
-        const idx3 = idx * 3;
-        normArr[idx3] = -dhdx * invLen;
-        normArr[idx3 + 1] = invLen;
-        normArr[idx3 + 2] = -dhdz * invLen;
-
-        // Multi-scale Laplacian Cavity Ambient Occlusion (moats, arches, battlements, turtle scutes!)
-        const avgNear =
-          (this.height[iz * N + xm] +
-            this.height[iz * N + xp] +
-            this.height[zm * N + ix] +
-            this.height[zp * N + ix]) *
-          0.25;
-        const avgFar =
-          (this.height[iz * N + xm3] +
-            this.height[iz * N + xp3] +
-            this.height[zm3 * N + ix] +
-            this.height[zp3 * N + ix]) *
-          0.25;
-        const cavity = Math.max(0, avgNear - h) * 5.2 + Math.max(0, avgFar - h) * 2.4;
-        const ao = THREE.MathUtils.clamp(1.0 - cavity, 0.34, 1.0);
-
-        const p = idx * 4;
-        tHalf[p] = toHalf(h);
-        tHalf[p + 1] = toHalf(THREE.MathUtils.clamp(this.wetness[idx], 0, 1));
-        tHalf[p + 2] = toHalf(THREE.MathUtils.clamp(this.detail[idx], -1, 1));
-        tHalf[p + 3] = toHalf(ao);
-      }
+    const tiles = this.dirtyTiles;
+    const n = this.tileCount;
+    if (fullNormals) {
+      // A full refresh supersedes pending ranges, including the initial
+      // terrain updates from before the first WebGL render.
+      posAttr.clearUpdateRanges();
+      normAttr.clearUpdateRanges();
+      tiles.fill(1);
     }
-
+    for (let z = 0; z < n; z++) {
+      const row = z * n;
+      const z0 = z * TILE;
+      const z1 = Math.min(N - 1, z0 + TILE - 1);
+      let firstX = N, lastX = -1;
+      for (let x = 0; x < n; x++) {
+        if (!tiles[row + x]) continue;
+        const x0 = x * TILE;
+        while (x + 1 < n && tiles[row + x + 1]) x++;
+        const x1 = Math.min(N - 1, (x + 1) * TILE - 1);
+        this.syncRegion(x0, x1, z0, z1);
+        firstX = Math.min(firstX, x0);
+        lastX = x1;
+      }
+      if (lastX < 0) continue;
+      // Coalesce GPU updates into row bands instead of a call per tile.
+      const first = (z0 * N + firstX) * 3;
+      const count = ((z1 - z0) * N + lastX - firstX + 1) * 3;
+      posAttr.addUpdateRange(first, count);
+      normAttr.addUpdateRange(first, count);
+    }
     posAttr.needsUpdate = true;
     normAttr.needsUpdate = true;
+    this.surfaceTexture.needsUpdate = true;
     this.terrainTexture.needsUpdate = true;
-    this.geometry.computeBoundingSphere();
+    tiles.fill(0);
     this.isDirty = false;
+  }
+
+  private syncRegion(x0: number, x1: number, z0: number, z1: number): void {
+    const N = this.gridSize;
+    const posArr = this.geometry.attributes.position.array;
+    const normArr = this.geometry.attributes.normal.array;
+    const inv2Cell = 1.0 / (2.0 * this.cellSize);
+    const tHalf = this.terrainHalfData;
+    const { height, wetness, compaction, detail, surfaceBytes } = this;
+
+    for (let z = z0; z <= z1; z++) {
+      const row = z * N;
+      const up = Math.max(0, z - 1) * N;
+      const down = Math.min(N - 1, z + 1) * N;
+      const up3 = Math.max(0, z - 3) * N;
+      const down3 = Math.min(N - 1, z + 3) * N;
+      for (let x = x0, i = row + x0; x <= x1; x++, i++) {
+        const h = height[i];
+        const left = height[x > 0 ? i - 1 : i];
+        const right = height[x < N - 1 ? i + 1 : i];
+        const top = height[up + x];
+        const bottom = height[down + x];
+        const dx = (right - left) * inv2Cell;
+        const dz = (bottom - top) * inv2Cell;
+        const invLen = 1 / Math.sqrt(dx * dx + 1 + dz * dz);
+        const j = i * 3;
+        posArr[j + 1] = h;
+        normArr[j] = -dx * invLen;
+        normArr[j + 1] = invLen;
+        normArr[j + 2] = -dz * invLen;
+
+        // Reuse the normal stencil for the near part of cavity occlusion.
+        const near = (left + right + top + bottom) * 0.25;
+        const far = (height[row + Math.max(0, x - 3)] + height[row + Math.min(N - 1, x + 3)] +
+                     height[up3 + x] + height[down3 + x]) * 0.25;
+        const cavity = Math.max(0, near - h) * 5.2 + Math.max(0, far - h) * 2.4;
+        const p = i * 4;
+        tHalf[i] = encodeHalf(h);
+        surfaceBytes[p] = (wetness[i] * 255 + 0.5) | 0;
+        surfaceBytes[p + 1] = (compaction[i] * 255 + 0.5) | 0;
+        surfaceBytes[p + 2] = (128.5 + THREE.MathUtils.clamp(detail[i], -1, 1) * 127) | 0;
+        surfaceBytes[p + 3] = (Math.max(0.34, 1 - cavity) * 255 + 0.5) | 0;
+      }
+    }
   }
 }

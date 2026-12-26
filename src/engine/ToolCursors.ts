@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { LoadedTextures } from './TextureLoader';
 import type { MoldId, PropId, ToolId } from '../types';
 import type { SandField } from './SandField';
+import { RAKE_RADIUS, RAKE_SCALE, TINE_COUNT, TINE_PITCH } from './Rake';
 
 /**
  * AAA Sculpted 3D Interactive Beach Tool Cursors:
@@ -394,9 +395,9 @@ export class ToolCursors {
     const waterInsideMat = new THREE.MeshPhysicalMaterial({
       color: new THREE.Color('#4cb6ca'),
       roughness: 0.08,
-      transmission: 0.6,
+      clearcoat: 0.75,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.62,
     });
 
     const roseFaceMat = new THREE.MeshStandardMaterial({
@@ -560,9 +561,9 @@ export class ToolCursors {
       new THREE.Vector2(0.038, 0.31),
     ];
     const tineGeo = new THREE.LatheGeometry(tinePts, 12);
-    for (let i = -3; i <= 3; i++) {
+    for (let i = 0; i < TINE_COUNT; i++) {
       const tine = new THREE.Mesh(tineGeo, woodMat);
-      tine.position.set(i * 0.21, 0, 0);
+      tine.position.set((i - (TINE_COUNT - 1) / 2) * TINE_PITCH, 0, 0);
       tine.castShadow = true;
       assembly.add(tine);
     }
@@ -603,7 +604,7 @@ export class ToolCursors {
       assembly.add(brace);
     }
 
-    assembly.scale.setScalar(0.82);
+    assembly.scale.setScalar(RAKE_SCALE);
     assembly.position.set(0, 0.18, 0);
     outerPivot.add(assembly);
     return outerPivot;
@@ -755,8 +756,8 @@ export class ToolCursors {
       this.groundRingMat.color.set('#7dd3fc');
       this.groundRingMat.opacity = 0.78;
     } else {
-      this.ringInnerR = 0.88;
-      this.ringOuterR = 0.98;
+      this.ringOuterR = tool === 'rake' ? RAKE_RADIUS : 0.98;
+      this.ringInnerR = this.ringOuterR - 0.10;
       this.groundRingMat.color.set('#fff4d2');
       this.groundRingMat.opacity = 0.56;
     }

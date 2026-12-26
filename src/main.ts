@@ -8,6 +8,16 @@ async function boot(): Promise<void> {
   if (!canvas || !uiRoot) return;
 
   let ui: PreschoolUI | null = null;
+  const params = new URLSearchParams(location.search);
+  const benchmark = params.get('benchmark') === '1';
+  const stats = !benchmark && params.get('stats') === '1'
+    ? document.createElement('div')
+    : null;
+  if (stats) {
+    stats.className = 'frame-stats';
+    stats.setAttribute('aria-hidden', 'true');
+    document.body.append(stats);
+  }
 
   const engine = new GameEngine(canvas, {
     onTreasureFound: (found, total, kind) => ui?.onTreasureFound(found, total, kind),
@@ -15,6 +25,9 @@ async function boot(): Promise<void> {
     onBlueprintProgress: (done, total, completed) => ui?.onBlueprintProgress(done, total, completed),
     onToolChange: () => ui?.syncSelection(),
     onTimeOfDayChange: (tod) => ui?.syncTimeOfDay(tod),
+    onFrameRate: fps => {
+      if (stats) stats.textContent = `${fps.toFixed(1)} fps · ${canvas.width} × ${canvas.height}`;
+    },
   });
 
   await engine.init();
@@ -22,6 +35,10 @@ async function boot(): Promise<void> {
 
   // Expose lightweight debug hook for automated visual verification & testing
   (window as unknown as { __goldenShore?: GameEngine }).__goldenShore = engine;
+  if (benchmark) {
+    const { runBenchmark } = await import('./benchmark');
+    void runBenchmark(engine, canvas);
+  }
 }
 
 void boot();

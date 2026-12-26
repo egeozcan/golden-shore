@@ -378,18 +378,15 @@ export class SkySystem {
 
     this.biolumIntensity = THREE.MathUtils.lerp(a.biolumIntensity, b.biolumIntensity, s);
     this.lanternIntensity = THREE.MathUtils.lerp(a.lanternIntensity, b.lanternIntensity, s);
+    this.castleGlowLight.visible = this.lanternIntensity > 0;
     this.castleGlowLight.intensity = this.lanternIntensity * 1.45;
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(a.exposure, b.exposure, s);
   }
 
   private rebuildEnvironmentMap(): void {
     this.cubeCamera.update(this.renderer, this.envScene);
-    const nextEnv = this.pmremGenerator.fromCubemap(this.cubeRenderTarget.texture);
-    this.scene.environment = nextEnv.texture;
-    if (this.currentEnvRT) {
-      this.currentEnvRT.dispose();
-    }
-    this.currentEnvRT = nextEnv;
+    this.currentEnvRT = this.pmremGenerator.fromCubemap(this.cubeRenderTarget.texture, this.currentEnvRT);
+    this.scene.environment = this.currentEnvRT.texture;
     this.envNeedsUpdate = false;
   }
 

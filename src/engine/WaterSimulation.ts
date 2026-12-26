@@ -1,17 +1,67 @@
 import * as THREE from 'three';
+import { createFieldTexture, encodeHalf } from './FieldTexture.ts';
+
+const GRAVITY = 9.81;
+// Effective depth of the moving layer. On the deep side the bed below it is
+// quiescent. This bounds wave speed even when a player digs a deep hole.
+const FLOW_DEPTH = 0.65;
+const DRY = 0.0001;
+const FOAM_SPEED = 0.18;
+const BED_STEP = 1 / 20;
+const DRY_HEIGHT = encodeHalf(-2);
+const DRY_DEPTH = encodeHalf(-0.07);
+
+interface WaterStep {
+  sandDirty: boolean;
+  minSX: number;
+  maxSX: number;
+  minSZ: number;
+  maxSZ: number;
+  surge: number;
+}
+
+interface SurfaceFrame {
+  dt: number;
+  travel: number;
+  foamDecay: number;
+  dryDecay: number;
+  sandN: number;
+  sandHeight: Float32Array;
+  sandWetness: Float32Array;
+  sandCompaction: Float32Array;
+  updates?: {
+    onBedChange(x: number, z: number, amount: number): void;
+    onWetRow(z: number): void;
+  };
+  change: WaterStep;
+}
+
+/** Signed discharge per metre of shared edge (m²/s), positive east or south. */
+function edgeFlow(
+  previous: number, leftH: number, leftBed: number, rightH: number, rightBed: number,
+  dt: number, pressure: number
+): number {
+  // A dry step blocks flow until the upstream free surface overtops it.
+  const h = Math.min(FLOW_DEPTH, Math.max(leftH, rightH) - Math.max(leftBed, rightBed));
+  if (h < DRY) return 0;
+  // Quadratic bottom friction dissipates a breaking wave as it thins out.
+  // Multiply through by the two depth terms for a single division per edge.
+  const scale = (h + 0.01) * (h + 0.006);
+  const drag = 0.55 * scale + 0.036 * (h + 0.01) + 0.18 * Math.abs(previous);
+  const flow = (previous + pressure * h * (leftH - rightH)) * scale / (scale + dt * drag);
+  // Limit jets across nearly vertical freshly dug banks.
+  return flow > 0
+    ? Math.min(flow, 3.5 * Math.min(h, leftH - leftBed))
+    : Math.max(flow, -3.5 * Math.min(h, rightH - rightBed));
+}
 
 /**
- * True Real-Time Coupled 2D Shallow-Water Virtual-Pipe Fluid Engine (Mei et al. 2007):
- * - 181x181 fluid grid (exact 2:1 subgrid of 361x361 SandField over 20m x 20m playable cove)
- * - Volume-conserving 4-pipe outflow flux solver with Manning depth-dependent friction (unconditionally stable!)
- * - ONE unified water domain: Mediterranean ocean waves + shore swash + flowing streams + dug canals + moats
- * - Pouring water on slopes streams downhill under gravity, splits around castles, pools level, & overflows rims
- * - Digging a canal to the ocean makes real ocean water rush in; breaching a moat drains water out to sea
- * - Coupled capillary sand wetting, realistic seepage into dry sand, and velocity-driven hydraulic erosion
- * - Exports HalfFloat fluidDataTex (surfaceH, depth, vx, vz) + foamDataTex for pixel-accurate GPU rendering!
+ * Shallow water over the deformable beach. Each cell shares a signed flux
+ * with its eastern and southern neighbors. All four edges use the same donor
+ * limit, so an outgoing volume is always an equal incoming volume next door.
  */
 export class WaterSimulation {
-  public readonly gridSize = 181;
+  public readonly gridSize = 241;
   public readonly worldSize = 20.0;
   public readonly halfSize = 10.0;
   public readonly cellSize: number;
@@ -19,15 +69,15 @@ export class WaterSimulation {
   public readonly bed: Float32Array;
   public readonly depth: Float32Array;
   public readonly surfaceH: Float32Array;
-  public readonly fluxL: Float32Array;
-  public readonly fluxR: Float32Array;
-  public readonly fluxT: Float32Array;
-  public readonly fluxB: Float32Array;
+  private readonly flowX: Float32Array;
+  private readonly flowZ: Float32Array;
   public readonly vx: Float32Array;
   public readonly vz: Float32Array;
   public readonly foam: Float32Array;
   public readonly foamNext: Float32Array;
+  /** Suspended sand as an equivalent bed thickness per water cell, in metres. */
   public readonly sediment: Float32Array;
+  private readonly incomingSand: Float32Array;
 
   public readonly fluidTexture: THREE.DataTexture;
   private readonly fluidHalfData: Uint16Array;
@@ -41,12 +91,11 @@ export class WaterSimulation {
   public swashIntensity = 0.35;
 
   private bigWaveTimer = 0;
+  private bedTime = 0;
   private readonly bigWaveDuration = 5.6;
 
-  // Scratch masks for horizontal water-surface extrapolation (prevents upward-creeping shoreline artifacts!)
-  private readonly extH: Float32Array;
+  // Zero for dry, one for water, two and three for the two shoreline rings.
   private readonly extMask: Uint8Array;
-  private readonly extMask2: Uint8Array;
 
   constructor() {
     const N = this.gridSize;
@@ -56,33 +105,25 @@ export class WaterSimulation {
     this.bed = new Float32Array(count);
     this.depth = new Float32Array(count);
     this.surfaceH = new Float32Array(count);
-    this.fluxL = new Float32Array(count);
-    this.fluxR = new Float32Array(count);
-    this.fluxT = new Float32Array(count);
-    this.fluxB = new Float32Array(count);
+    this.flowX = new Float32Array(count);
+    this.flowZ = new Float32Array(count);
     this.vx = new Float32Array(count);
     this.vz = new Float32Array(count);
     this.foam = new Float32Array(count);
     this.foamNext = new Float32Array(count);
     this.sediment = new Float32Array(count);
+    this.incomingSand = new Float32Array(count);
 
-    this.extH = new Float32Array(count);
     this.extMask = new Uint8Array(count);
-    this.extMask2 = new Uint8Array(count);
 
-    this.fluidHalfData = new Uint16Array(count * 4);
-    this.fluidTexture = new THREE.DataTexture(
-      this.fluidHalfData,
-      N,
-      N,
-      THREE.RGBAFormat,
-      THREE.HalfFloatType
-    );
-    this.fluidTexture.minFilter = THREE.LinearFilter;
-    this.fluidTexture.magFilter = THREE.LinearFilter;
-    this.fluidTexture.wrapS = THREE.ClampToEdgeWrapping;
-    this.fluidTexture.wrapT = THREE.ClampToEdgeWrapping;
-    this.fluidTexture.flipY = false;
+    const fluid = createFieldTexture(N, 4);
+    this.fluidHalfData = fluid.data;
+    this.fluidTexture = fluid.texture;
+    this.surfaceH.fill(-2);
+    for (let p = 0; p < fluid.data.length; p += 4) {
+      fluid.data[p] = DRY_HEIGHT;
+      fluid.data[p + 1] = DRY_DEPTH;
+    }
 
     this.foamByteData = new Uint8Array(count * 4);
     this.foamTexture = new THREE.DataTexture(
@@ -107,7 +148,7 @@ export class WaterSimulation {
     return -this.halfSize + i * this.cellSize;
   }
 
-  /** Syncs the 181x181 fluid bed elevation from the 361x361 SandField height array (exact 2:1 coupling) */
+  /** Syncs the 241x241 fluid bed elevation from the 481x481 SandField height array (exact 2:1 coupling) */
   public syncBedFromSand(
     sandHeight: Float32Array,
     sandN: number,
@@ -143,18 +184,22 @@ export class WaterSimulation {
     }
   }
 
-  /** Resets fluid state to natural calm coastal ocean at sea level */
-  public resetOcean(): void {
-    const N = this.gridSize;
-    this.fluxL.fill(0);
-    this.fluxR.fill(0);
-    this.fluxT.fill(0);
-    this.fluxB.fill(0);
+  private resetMotion(): void {
+    this.bigWaveTimer = 0;
+    this.bedTime = 0;
+    this.flowX.fill(0);
+    this.flowZ.fill(0);
     this.vx.fill(0);
     this.vz.fill(0);
     this.foam.fill(0);
-    this.sediment.fill(0);
+    this.foamNext.fill(0);
+  }
 
+  /** Resets fluid state to natural calm coastal ocean at sea level */
+  public resetOcean(): void {
+    const N = this.gridSize;
+    this.resetMotion();
+    this.sediment.fill(0);
     for (let fz = 0; fz < N; fz++) {
       const wz = this.indexToWorld(fz);
       for (let fx = 0; fx < N; fx++) {
@@ -168,19 +213,17 @@ export class WaterSimulation {
         }
       }
     }
+    this.sampleSurf();
     this.uploadTextures();
   }
 
   /** Restores depth snapshot for undo & zeroes momentum */
-  public restoreDepth(snapshotDepth: Float32Array): void {
+  public restoreDepth(snapshotDepth: Float32Array, sediment?: Float32Array): void {
+    this.resetMotion();
     this.depth.set(snapshotDepth);
-    this.fluxL.fill(0);
-    this.fluxR.fill(0);
-    this.fluxT.fill(0);
-    this.fluxB.fill(0);
-    this.vx.fill(0);
-    this.vz.fill(0);
-    this.foam.fill(0);
+    if (sediment) this.sediment.set(sediment);
+    else this.sediment.fill(0);
+    this.sampleSurf();
     this.uploadTextures();
   }
 
@@ -202,10 +245,10 @@ export class WaterSimulation {
       for (let fx = minX; fx <= maxX; fx++) {
         const x = this.indexToWorld(fx);
         const dx = x - wx;
-        const dist = Math.hypot(dx, dz) * invR;
-        if (dist >= 1) continue;
+        const dist2 = (dx * dx + dz * dz) * invR * invR;
+        if (dist2 >= 1) continue;
 
-        const falloff = Math.pow(1 - dist * dist, 1.4);
+        const falloff = Math.pow(1 - dist2, 1.4);
         const idx = fz * N + fx;
         const addD = rate * falloff * dt;
         this.depth[idx] = Math.min(2.2, this.depth[idx] + addD);
@@ -214,12 +257,36 @@ export class WaterSimulation {
         this.foam[idx] = Math.min(1.0, this.foam[idx] + falloff * dt * 2.6);
 
         // Gentle radial splash impulse so concentric ripples radiate smoothly outward!
-        const rLen = Math.hypot(dx, dz) + 0.05;
-        const impulse = addD * 0.12;
-        if (dx < 0) this.fluxL[idx] += (-dx / rLen) * impulse;
-        else this.fluxR[idx] += (dx / rLen) * impulse;
-        if (dz < 0) this.fluxT[idx] += (-dz / rLen) * impulse;
-        else this.fluxB[idx] += (dz / rLen) * impulse;
+        const impulse = addD * 0.65 / (Math.sqrt(dx * dx + dz * dz) + 0.05);
+        this.flowX[dx < 0 ? idx - 1 : idx] += dx * impulse;
+        this.flowZ[dz < 0 ? idx - N : idx] += dz * impulse;
+      }
+    }
+  }
+
+  /** A drop or hull displaces existing water by pushing on shared edges. */
+  public disturbSurface(wx: number, wz: number, radius: number, speed: number): void {
+    const { gridSize: N, depth, flowX, flowZ, foam } = this;
+    const cx = this.worldToIndexFloat(wx), cz = this.worldToIndexFloat(wz);
+    const r = Math.max(1.5, radius / this.cellSize);
+    const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(N - 2, Math.ceil(cx + r));
+    const z0 = Math.max(0, Math.floor(cz - r)), z1 = Math.min(N - 2, Math.ceil(cz + r));
+    for (let z = z0; z <= z1; z++) {
+      const dz = (z - cz) / r;
+      const edgeZ = (z + 0.5 - cz) / r;
+      for (let x = x0; x <= x1; x++) {
+        const i = z * N + x;
+        const h = Math.min(depth[i], 0.12);
+        if (h < 0.003) continue;
+        const dx = (x - cx) / r;
+        const edgeX = (x + 0.5 - cx) / r;
+        // Evaluate each impulse at its edge midpoint to keep the ring symmetric.
+        const fx = Math.max(0, 1 - edgeX * edgeX - dz * dz);
+        const fz = Math.max(0, 1 - dx * dx - edgeZ * edgeZ);
+        flowX[i] += speed * Math.min(h, depth[i + 1]) * edgeX * fx * fx;
+        flowZ[i] += speed * Math.min(h, depth[i + N]) * edgeZ * fz * fz;
+        const splash = Math.max(0, 1 - dx * dx - dz * dz);
+        foam[i] = Math.min(1, foam[i] + speed * splash * splash * 0.65);
       }
     }
   }
@@ -264,9 +331,213 @@ export class WaterSimulation {
     return this.seaLevel + 0.08 + swell1 + swell2 + surge * 0.56;
   }
 
+  // Follow the sea inland along several transects. A filled moat beyond a
+  // dry bank must not move the shoreline or drive the sound of the surf.
+  private sampleSurf(): void {
+    const { gridSize: N, depth, bed, vz, foam } = this;
+    let rows = 0, levels = 0, intensity = 0, samples = 0;
+    for (let k = 1; k < 10; k++) {
+      let front = (N - 1) * N + Math.round((N - 1) * k / 10);
+      if (depth[front] < 0.01) continue;
+      while (front >= N && depth[front - N] >= 0.01) front -= N;
+      rows += Math.floor(front / N);
+      levels += bed[front] + depth[front];
+      // Sample just behind the leading edge, where the flow is still strong.
+      const i = Math.min(front + 3 * N, front % N + (N - 1) * N);
+      intensity += Math.min(1, Math.max(0, -vz[i]) * 0.85 + foam[i] * 0.5);
+      samples++;
+    }
+    this.currentSwashZ = samples ? this.indexToWorld(rows / samples) : this.halfSize;
+    this.currentSwashWaterY = samples ? levels / samples : this.seaLevel;
+    this.swashIntensity = samples ? intensity / samples : 0;
+  }
+
+  private advanceFlow(time: number, dt: number, surge: number): void {
+    const N = this.gridSize;
+    const { depth, bed, incomingSand } = this;
+    const coast = (N - 1) * N;
+    const dtOverLength = dt / this.cellSize;
+    const blend = 1 - Math.exp(-dt * 44);
+
+    // Empty beach above the first pool requires no pressure solve. Include
+    // one dry row for the advancing front and clear any receding momentum.
+    let first = 0;
+    while (first < coast && depth[first] === 0) first++;
+    const start = Math.max(0, Math.floor(first / N) - 1);
+    const offset = start * N;
+    this.flowX.fill(0, 0, offset);
+    this.flowZ.fill(0, 0, offset);
+    this.vx.fill(0, 0, offset);
+    this.vz.fill(0, 0, offset);
+    incomingSand.fill(0, offset);
+
+    // Prescribed offshore reservoir. The other three boundaries are closed.
+    for (let x = 0; x < N; x++) {
+      const level = this.getOceanBoundaryHeight(this.indexToWorld(x), time, surge);
+      depth[coast + x] = Math.max(0, level - bed[coast + x]);
+    }
+
+    // Visit each edge once. By the time we bound a donor's total outflow,
+    // the west and north faces have already been computed in this sweep.
+    for (let z = start; z < N - 1; z++) this.computeFlux(z, dt, dtOverLength);
+    for (let z = start; z < N - 1; z++) this.transport(z, dtOverLength, blend);
+  }
+
+  private computeFlux(z: number, dt: number, dtOverLength: number): void {
+    const { gridSize: N, depth, bed, flowX, flowZ, sediment, incomingSand } = this;
+    const pressure = dtOverLength * GRAVITY;
+    const maxRate = this.cellSize / dt;
+    for (let x = 0, i = z * N; x < N; x++, i++) {
+      const d = depth[i];
+      if (d === 0 && depth[i + 1] < DRY && depth[i + N] < DRY) {
+        flowX[i] = flowZ[i] = 0;
+        continue;
+      }
+      const h = bed[i] + d;
+      const right = x === N - 1 ? 0 :
+        edgeFlow(flowX[i], h, bed[i], bed[i + 1] + depth[i + 1], bed[i + 1], dt, pressure);
+      const down = edgeFlow(flowZ[i], h, bed[i], bed[i + N] + depth[i + N], bed[i + N], dt, pressure);
+      flowX[i] = right;
+      flowZ[i] = down;
+      const left = x > 0 ? flowX[i - 1] : 0;
+      const up = z > 0 ? flowZ[i - N] : 0;
+      const out = Math.max(0, right) + Math.max(0, down) - Math.min(0, left) - Math.min(0, up);
+      if (out > d * maxRate) {
+        const scale = d * maxRate / out;
+        if (left < 0) flowX[i - 1] *= scale;
+        if (up < 0) flowZ[i - N] *= scale;
+        if (right > 0) flowX[i] *= scale;
+        if (down > 0) flowZ[i] *= scale;
+      }
+      // Upwind transport. Use the same volume limit for the suspended load.
+      // Queue arrivals so a grain never travels twice in one sweep.
+      if (sediment[i] > 0 && out > 0 && d > 0) {
+        const moved = sediment[i] * Math.min(1, out * dtOverLength / d);
+        const perFlux = moved / out;
+        sediment[i] -= moved;
+        if (left < 0) incomingSand[i - 1] -= left * perFlux;
+        if (up < 0) incomingSand[i - N] -= up * perFlux;
+        if (right > 0) incomingSand[i + 1] += right * perFlux;
+        if (down > 0) incomingSand[i + N] += down * perFlux;
+      }
+    }
+  }
+
+  private transport(z: number, dtOverLength: number, blend: number): void {
+    const { gridSize: N, depth, flowX, flowZ, vx, vz, sediment, incomingSand } = this;
+    for (let x = 0, i = z * N; x < N; x++, i++) {
+      const left = x > 0 ? flowX[i - 1] : 0;
+      const up = z > 0 ? flowZ[i - N] : 0;
+      const right = flowX[i];
+      const down = flowZ[i];
+      const old = depth[i];
+      const d = Math.max(0, old + dtOverLength * (left - right + up - down));
+      depth[i] = d;
+      sediment[i] += incomingSand[i];
+      if (d > 0.001) {
+        const inv = 1 / Math.max(0.04, old + d);
+        vx[i] += (THREE.MathUtils.clamp((left + right) * inv, -3.5, 3.5) - vx[i]) * blend;
+        vz[i] += (THREE.MathUtils.clamp((up + down) * inv, -3.5, 3.5) - vz[i]) * blend;
+      } else {
+        vx[i] = vz[i] = 0;
+      }
+    }
+  }
+
+  private advectFoam(
+    i: number, fx: number, fz: number, speed: number, travel: number, foamDecay: number, dt: number
+  ): void {
+    const { gridSize: N, vx, vz, depth, foam, foamNext } = this;
+    // Trace bubbles backwards through the current. Whitewater forms
+    // mainly at shallow breaking fronts, not across the entire swell.
+    const srcX = Math.max(0, Math.min(N - 1.001, fx - vx[i] * travel));
+    const srcZ = Math.max(0, Math.min(N - 1.001, fz - vz[i] * travel));
+    const x = srcX | 0, z = srcZ | 0;
+    const tx = srcX - x, tz = srcZ - z;
+    const j = z * N + x;
+    const a = foam[j] + (foam[j + 1] - foam[j]) * tx;
+    const b = foam[j + N] + (foam[j + N + 1] - foam[j + N]) * tx;
+    const bubbles = (a + (b - a) * tz) * foamDecay;
+    if (speed <= FOAM_SPEED) {
+      foamNext[i] = bubbles;
+      return;
+    }
+    const breaking = Math.max(0, 1 - depth[i] * 3.5) * (speed - FOAM_SPEED);
+    const churn = Math.max(0, speed - 0.95);
+    foamNext[i] = Math.min(1, bubbles + dt * Math.min(3, breaking * 4 + churn));
+  }
+
+  private wetBank(
+    i: number, center: number, sandN: number, sandHeight: Float32Array, sandWetness: Float32Array,
+    d: number, dt: number
+  ): boolean {
+    // Even films too thin to render can soak into exposed sand. A dry
+    // surface absorbs faster. Leave submerged basins water-tight.
+    let absorbed = 0;
+    if (this.bed[i] > this.seaLevel + 0.06) {
+      const dryness = 1 - sandWetness[center];
+      absorbed = Math.min(d, (0.00045 + dryness * dryness * 0.024) * dt);
+      this.depth[i] = d - absorbed;
+    }
+
+    // Saturated seabed is common. Avoid recomputing the full wetting
+    // stencil when none of its samples could take up more moisture.
+    const north = center - sandN, south = center + sandN;
+    if (sandWetness[center] >= 0.999 && sandWetness[center - 1] >= 0.999 && sandWetness[center + 1] >= 0.999 &&
+        sandWetness[north] >= 0.999 && sandWetness[north - 1] >= 0.999 && sandWetness[north + 1] >= 0.999 &&
+        sandWetness[south] >= 0.999 && sandWetness[south - 1] >= 0.999 && sandWetness[south + 1] >= 0.999) return false;
+
+    // A symmetric tent gives every fine vertex the same total exposure
+    // under a flat pool. Test the actual fine elevation on sloping banks.
+    const level = this.bed[i] + d;
+    const soak = Math.min(1, absorbed / 0.02 + dt * (3.2 + d * 10) * Math.min(1, d * 20));
+    let changed = false;
+    for (let oz = -1; oz <= 1; oz++) {
+      const row = center + oz * sandN;
+      const weight = oz === 0 ? soak : 0.5 * soak;
+      for (let ox = -1; ox <= 1; ox++) {
+        const j = row + ox;
+        if (sandWetness[j] >= 0.999) continue;
+        const target = Math.min(1, 0.78 + (level - sandHeight[j]) * 5.8);
+        if (sandWetness[j] < target) {
+          sandWetness[j] += (target - sandWetness[j]) * (ox === 0 ? weight : weight * 0.5);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   /**
-   * Runs one frame of coupled Shallow-Water Fluid Physics + Capillary Sand Wetting + Hydraulic Erosion!
-   * Returns dirty sand bounding box if hydraulic erosion or wetting modified the SandField.
+   * Exchange sediment with an overlapping tent on the 2:1 sand lattice.
+   * The weights sum to four sand cells, the area of one water cell. Measure
+   * the actual transfer so hitting the dig floor cannot create extra sand.
+   */
+  private exchangeSand(
+    i: number, center: number, n: number, height: Float32Array, compaction: Float32Array, amount: number
+  ): void {
+    let transfer = 0;
+    for (let z = -1; z <= 1; z++) {
+      const row = center + z * n;
+      const weight = z === 0 ? amount : 0.5 * amount;
+      for (let x = -1; x <= 1; x++) {
+        const j = row + x;
+        const old = height[j];
+        const delta = x === 0 ? weight : weight * 0.5;
+        height[j] = old + Math.max(delta, Math.min(0, -0.95 - old));
+        const change = height[j] - old;
+        transfer += change;
+        if (change < 0) compaction[j] = Math.max(0, compaction[j] + change * 3.5);
+      }
+    }
+    // Discard the rounding remainder after settling the entire load. It can
+    // be smaller than a float32 height increment and never settle otherwise.
+    this.sediment[i] = amount === this.sediment[i] ? 0 : Math.max(0, this.sediment[i] - transfer * 0.25);
+  }
+
+  /**
+   * Advance flow, wet the banks and exchange suspended sand with the bed.
+   * Returns the bounds of changes in elevation. Moisture has a separate render path.
    */
   public step(
     elapsed: number,
@@ -275,16 +546,10 @@ export class WaterSimulation {
     sandWetness: Float32Array,
     sandCompaction: Float32Array,
     sandN: number,
-    skipTextureUpload = false
-  ): {
-    sandDirty: boolean;
-    minSX: number;
-    maxSX: number;
-    minSZ: number;
-    maxSZ: number;
-    surge: number;
-  } {
-    const clampedDt = Math.min(0.034, Math.max(0.004, dt));
+    skipTextureUpload = false,
+    updates?: SurfaceFrame['updates']
+  ): WaterStep {
+    const clampedDt = Math.min(0.05, Math.max(0, dt));
 
     // Big wave surge envelope
     let surge = 0;
@@ -295,355 +560,166 @@ export class WaterSimulation {
       surge = Math.sin(Math.pow(u, 0.72) * Math.PI);
     }
 
-    const naturalSwash = Math.sin(elapsed * 1.15) * 0.5 + 0.5;
-    this.swashIntensity = Math.min(1, naturalSwash * 0.62 + surge * 0.95);
-    this.currentSwashWaterY = this.seaLevel + 0.08 + naturalSwash * 0.12 + surge * 0.52;
-    this.currentSwashZ = 6.2 - naturalSwash * 1.1 - surge * 3.8;
-
     const N = this.gridSize;
     const l = this.cellSize;
-    const cellArea = l * l;
-    const invCellArea = 1.0 / cellArea;
-    const g = 9.81;
-    // Pipe cross-section tuned for snappy, lively beach-water flow speed
-    const pipeCoeff = g * 0.34 * l;
-
-    const substeps = 6;
-    const subDt = clampedDt / substeps;
-
-    const bed = this.bed;
-    const depth = this.depth;
-    const fL = this.fluxL;
-    const fR = this.fluxR;
-    const fT = this.fluxT;
-    const fB = this.fluxB;
-    const vx = this.vx;
-    const vz = this.vz;
-    const foam = this.foam;
-
+    // Keep the 2D Courant number below 0.56. Only long frames need
+    // subdivision, in contrast to running six full sweeps at every refresh.
+    const maxStep = 0.56 * l / Math.sqrt(GRAVITY * FLOW_DEPTH);
+    const substeps = Math.ceil(clampedDt / maxStep);
     for (let s = 0; s < substeps; s++) {
-      const subTime = elapsed - clampedDt + (s + 1) * subDt;
-
-      // 1. Drive physical Mediterranean ocean boundary along bottom 3 rows (z = +9.78..+10.0m)
-      for (let fz = N - 3; fz < N; fz++) {
-        const blend = fz === N - 1 ? 1.0 : fz === N - 2 ? 0.65 : 0.32;
-        for (let fx = 0; fx < N; fx++) {
-          const wx = this.indexToWorld(fx);
-          const idx = fz * N + fx;
-          const targetY = this.getOceanBoundaryHeight(wx, subTime, surge);
-          const targetD = Math.max(0, targetY - bed[idx]);
-          depth[idx] += (targetD - depth[idx]) * blend;
-          if (surge > 0.15 && fz === N - 2) {
-            // Inward shore wave momentum push during big wave!
-            fT[idx] = Math.max(fT[idx], surge * 0.055 * targetD);
-          }
-        }
-      }
-
-      // Open outflow / reflective edges on left, right, and rear cliff boundaries
-      for (let fx = 0; fx < N; fx++) {
-        fT[fx] = 0;
-        fB[(N - 1) * N + fx] = 0;
-      }
-      for (let fz = 0; fz < N; fz++) {
-        fL[fz * N] = 0;
-        fR[fz * N + (N - 1)] = 0;
-      }
-
-      // 2. Virtual-Pipe Outflow Flux Update + Volume Conservation Scaling
-      const dtPipe = subDt * pipeCoeff;
-      for (let fz = 1; fz < N - 1; fz++) {
-        const row = fz * N;
-        for (let fx = 1; fx < N - 1; fx++) {
-          const idx = row + fx;
-          const d = depth[idx];
-          if (d < 0.00015) {
-            fL[idx] = 0;
-            fR[idx] = 0;
-            fT[idx] = 0;
-            fB[idx] = 0;
-            continue;
-          }
-
-          const H = bed[idx] + d;
-          // Depth-dependent Manning friction: deep water flows freely with waves; ultra-thin films settle gently!
-          const damp = Math.exp(-subDt * (0.85 + 0.052 / (d + 0.016)));
-
-          let lOut = fL[idx] * damp + dtPipe * (H - (bed[idx - 1] + depth[idx - 1]));
-          let rOut = fR[idx] * damp + dtPipe * (H - (bed[idx + 1] + depth[idx + 1]));
-          let tOut = fT[idx] * damp + dtPipe * (H - (bed[idx - N] + depth[idx - N]));
-          let bOut = fB[idx] * damp + dtPipe * (H - (bed[idx + N] + depth[idx + N]));
-
-          if (lOut < 0) lOut = 0;
-          if (rOut < 0) rOut = 0;
-          if (tOut < 0) tOut = 0;
-          if (bOut < 0) bOut = 0;
-
-          const totalOut = lOut + rOut + tOut + bOut;
-          if (totalOut > 1e-8) {
-            const maxOut = (d * cellArea) / subDt;
-            if (totalOut > maxOut) {
-              const K = maxOut / totalOut;
-              lOut *= K;
-              rOut *= K;
-              tOut *= K;
-              bOut *= K;
-            }
-          }
-
-          fL[idx] = lOut;
-          fR[idx] = rOut;
-          fT[idx] = tOut;
-          fB[idx] = bOut;
-        }
-      }
-
-      // 3. Conservative Depth Update + Velocity Field
-      const lastSub = s === substeps - 1;
-      for (let fz = 1; fz < N - 1; fz++) {
-        const row = fz * N;
-        for (let fx = 1; fx < N - 1; fx++) {
-          const idx = row + fx;
-          const inFlow = fR[idx - 1] + fL[idx + 1] + fB[idx - N] + fT[idx + N];
-          const outFlow = fL[idx] + fR[idx] + fT[idx] + fB[idx];
-          const dOld = depth[idx];
-          let dNew = dOld + subDt * (inFlow - outFlow) * invCellArea;
-          if (dNew < 0.00008) dNew = 0;
-          depth[idx] = dNew;
-
-          if (lastSub) {
-            const dAvg = 0.5 * (dOld + dNew);
-            if (dAvg > 0.0015) {
-              const wxFlow = 0.5 * (fR[idx - 1] - fL[idx] + fR[idx] - fL[idx + 1]);
-              const wzFlow = 0.5 * (fB[idx - N] - fT[idx] + fB[idx] - fT[idx + N]);
-              const invDen = 1.0 / (l * Math.max(0.025, dAvg));
-              const nvx = THREE.MathUtils.clamp(wxFlow * invDen, -3.5, 3.5);
-              const nvz = THREE.MathUtils.clamp(wzFlow * invDen, -3.5, 3.5);
-              vx[idx] = vx[idx] * 0.45 + nvx * 0.55;
-              vz[idx] = vz[idx] * 0.45 + nvz * 0.55;
-            } else {
-              vx[idx] *= 0.6;
-              vz[idx] *= 0.6;
-            }
-          }
-        }
-      }
+      const subDt = clampedDt / substeps;
+      this.advanceFlow(elapsed - clampedDt + (s + 1) * subDt, subDt, surge);
     }
 
-    // 4. Foam Advection/Generation + Coupled Sand Wetting, Infiltration & Hydraulic Erosion!
-    let sandDirty = false;
-    let minSX = sandN;
-    let maxSX = -1;
-    let minSZ = sandN;
-    let maxSZ = -1;
-
-    const foamDecay = Math.exp(-clampedDt * 0.95);
-    const foamNext = this.foamNext;
-
-    for (let fz = 1; fz < N - 1; fz++) {
-      const row = fz * N;
-      const sz = fz * 2;
-      for (let fx = 1; fx < N - 1; fx++) {
-        const idx = row + fx;
-        const d = depth[idx];
-        const sx = fx * 2;
-        const sIdx = sz * sandN + sx;
-        const spd = Math.hypot(vx[idx], vz[idx]);
-
-        // Semi-Lagrangian foam advection along real fluid velocity!
-        const srcX = THREE.MathUtils.clamp(fx - (vx[idx] * clampedDt) / l, 1, N - 2);
-        const srcZ = THREE.MathUtils.clamp(fz - (vz[idx] * clampedDt) / l, 1, N - 2);
-        const sx0 = Math.floor(srcX);
-        const sz0 = Math.floor(srcZ);
-        const tx = srcX - sx0;
-        const tz = srcZ - sz0;
-        const i00 = sz0 * N + sx0;
-        const advFoam =
-          (foam[i00] * (1 - tx) + foam[i00 + 1] * tx) * (1 - tz) +
-          (foam[i00 + N] * (1 - tx) + foam[i00 + N + 1] * tx) * tz;
-
-        let newFoam = advFoam * foamDecay;
-
-        if (d > 0.002) {
-          // Generate aerated white foam on fast streams, shallow breaking fronts, and wave surges!
-          const shallowWaveFront = d < 0.22 ? THREE.MathUtils.clamp((spd - 0.16) * 2.2, 0, 1) : 0;
-          const fastStream = THREE.MathUtils.clamp((spd - 0.34) * 1.8, 0, 1);
-          const dryEdgeHit =
-            depth[idx - 1] < 0.004 || depth[idx + 1] < 0.004 || depth[idx - N] < 0.004 || depth[idx + N] < 0.004
-              ? THREE.MathUtils.clamp(spd * 2.1, 0, 0.85)
-              : 0;
-          const gen = Math.max(shallowWaveFront, fastStream, dryEdgeHit);
-          newFoam = Math.min(1.0, newFoam + gen * clampedDt * 2.8);
-
-          // Smooth continuous capillary moisture weighted by actual water depth (ZERO coarse grid sawtooth!)
-          const depthFactor = Math.min(1.0, d * 16.0);
-          const wetBoost = Math.min(1.0, clampedDt * (3.2 + d * 10.0) * depthFactor);
-          for (let oz = -1; oz <= 1; oz++) {
-            const nz = sz + oz;
-            if (nz < 0 || nz >= sandN) continue;
-            for (let ox = -1; ox <= 1; ox++) {
-              const nx = sx + ox;
-              if (nx < 0 || nx >= sandN) continue;
-              const nIdx = nz * sandN + nx;
-              const distW = ox === 0 && oz === 0 ? 1.0 : ox === 0 || oz === 0 ? 0.65 : 0.35;
-              const targetW = Math.min(1.0, (0.72 + depthFactor * 0.28) * distW + (1 - distW) * 0.55);
-              if (sandWetness[nIdx] < targetW - 0.005) {
-                sandWetness[nIdx] += (targetW - sandWetness[nIdx]) * wetBoost * distW;
-                sandDirty = true;
-                if (nx < minSX) minSX = nx;
-                if (nx > maxSX) maxSX = nx;
-                if (nz < minSZ) minSZ = nz;
-                if (nz > maxSZ) maxSZ = nz;
-              }
-            }
-          }
-
-          // Realistic infiltration into dry high sand (pooled wet basins retain water cleanly!)
-          const localWet = sandWetness[sIdx];
-          if (bed[idx] > this.seaLevel + 0.06) {
-            const seepRate = localWet < 0.86 ? (1.0 - localWet) * 0.024 : 0.00045;
-            depth[idx] = Math.max(0, d - seepRate * clampedDt);
-          }
-
-          // Real Coupled Hydraulic Erosion & Sediment Deposition (gentle, tactile, physically grounded!)
-          if (spd > 0.28 && fz < N - 8) {
-            const dhx = (bed[idx + 1] - bed[idx - 1]) / (2 * l);
-            const dhz = (bed[idx + N] - bed[idx - N]) / (2 * l);
-            const slope = Math.min(1.4, Math.hypot(dhx, dhz));
-            const capacity = 0.032 * spd * Math.min(1.0, d * 6.0) * (0.3 + slope * 1.4);
-            const curSed = this.sediment[idx];
-            const comp = sandCompaction[sIdx];
-            // Packed wet sandcastles resist erosion 3x longer than loose dry sand, but heavy floods erode them!
-            const resist = 1.0 - comp * 0.68;
-
-            if (capacity > curSed) {
-              const erode = Math.min(0.012, (capacity - curSed) * 0.42 * resist * clampedDt);
-              if (erode > 0.00005 && sandHeight[sIdx] > -0.92) {
-                // Smoothly distribute erosion across the 2x2 sand footprint so no spiky aliasing appears!
-                for (let oz = 0; oz <= 1; oz++) {
-                  for (let ox = 0; ox <= 1; ox++) {
-                    const ex = Math.min(sandN - 1, sx + ox);
-                    const ez = Math.min(sandN - 1, sz + oz);
-                    const eIdx = ez * sandN + ex;
-                    const w = ox === 0 && oz === 0 ? 1.0 : 0.55;
-                    sandHeight[eIdx] = Math.max(-0.95, sandHeight[eIdx] - erode * w);
-                    // Heavy water flow gradually softens packed castle sand
-                    sandCompaction[eIdx] = Math.max(0.15, sandCompaction[eIdx] - erode * 3.5);
-                    if (ex < minSX) minSX = ex;
-                    if (ex > maxSX) maxSX = ex;
-                    if (ez < minSZ) minSZ = ez;
-                    if (ez > maxSZ) maxSZ = ez;
-                  }
-                }
-                bed[idx] -= erode * 0.78;
-                this.sediment[idx] += erode;
-                sandDirty = true;
-              }
-            } else if (curSed > 0.0001) {
-              const deposit = Math.min(curSed, (curSed - capacity) * 0.32 * clampedDt);
-              sandHeight[sIdx] += deposit;
-              bed[idx] += deposit;
-              this.sediment[idx] -= deposit;
-              sandDirty = true;
-              if (sx < minSX) minSX = sx;
-              if (sx > maxSX) maxSX = sx;
-              if (sz < minSZ) minSZ = sz;
-              if (sz > maxSZ) maxSZ = sz;
-            }
-          }
-        } else {
-          // Receding foam lingers briefly as delicate bubbles on glistening wet sand
-          newFoam *= 0.88;
-        }
-
-        foamNext[idx] = newFoam;
-      }
+    const change = { sandDirty: false, minSX: sandN, maxSX: -1, minSZ: sandN, maxSZ: -1, surge };
+    const frame: SurfaceFrame = {
+      dt: clampedDt, travel: clampedDt / l,
+      foamDecay: Math.exp(-clampedDt * 1.25), dryDecay: Math.exp(-clampedDt * 8),
+      sandHeight, sandWetness, sandCompaction, sandN, updates, change,
+    };
+    // Transport grains on every fluid substep. The much slower exchange
+    // with the bed (at most 0.9 mm per tick of erosion) runs at 20 Hz.
+    // Stagger bands so the renderer can update a few strips each frame.
+    const previousBedTime = this.bedTime;
+    this.bedTime += clampedDt;
+    for (let fz = 0; fz < N - 1; fz++) {
+      const phase = (Math.floor(fz / 16) % 3) / 3 + 1e-8;
+      const exchange = Math.floor(this.bedTime / BED_STEP + phase) > Math.floor(previousBedTime / BED_STEP + phase);
+      this.updateSurfaceRow(fz, exchange, frame);
     }
-
-    this.foam.set(foamNext);
-    if (!skipTextureUpload) {
-      this.uploadTextures();
-    }
-
-    return { sandDirty, minSX, maxSX, minSZ, maxSZ, surge };
+    this.foam.set(this.foamNext);
+    this.sampleSurf();
+    const { minSX, maxSX, minSZ, maxSZ } = change;
+    change.sandDirty = maxSX >= minSX;
+    if (change.sandDirty) this.syncBedFromSand(sandHeight, sandN, minSX, maxSX, minSZ, maxSZ);
+    if (!skipTextureUpload) this.uploadTextures();
+    return change;
   }
 
-  /**
-   * Computes horizontally extrapolated water surface elevation (eliminating jagged shoreline polygons!)
-   * and uploads fluidTexture (HalfFloat RGBA) + foamTexture (RGBA8) to GPU.
-   */
+  private updateSurfaceRow(fz: number, exchange: boolean, frame: SurfaceFrame): void {
+    const { gridSize: N, cellSize: l, depth, bed, vx, vz, foam, foamNext, sediment } = this;
+    const { dt, travel, foamDecay, dryDecay, sandN, sandHeight, sandWetness, sandCompaction, updates, change } = frame;
+    const sz = Math.max(1, fz * 2);
+    let wetted = false;
+    for (let fx = 0, i = fz * N; fx < N; fx++, i++) {
+      const d = depth[i];
+      const load = sediment[i];
+      if (d <= 0.001) {
+        foamNext[i] = foam[i] > 0.002 ? foam[i] * dryDecay : 0;
+        if (load === 0 && (d === 0 || bed[i] <= this.seaLevel + 0.06)) continue;
+      }
+
+      const sx = Math.max(1, Math.min(sandN - 2, fx * 2));
+      const center = sz * sandN + sx;
+      const speed2 = vx[i] * vx[i] + vz[i] * vz[i];
+      // Slower currents still carry bubbles but cannot break or erode.
+      const speed = speed2 > FOAM_SPEED * FOAM_SPEED ? Math.sqrt(speed2) : 0;
+      if (d > 0.001) {
+        this.advectFoam(i, fx, fz, speed, travel, foamDecay, dt);
+      }
+      if (d > 0 && this.wetBank(i, center, sandN, sandHeight, sandWetness, d, dt)) wetted = true;
+
+      // Fast, shallow currents entrain grains. As flow slows or the film
+      // dries up, suspended grains settle out even at zero velocity.
+      if (!exchange && (d > 0.001 || load === 0)) continue;
+      let capacity = 0;
+      if (speed > 0.38 && d > 0.002 && d < 0.85 && fx > 0 && fx < N - 1 && fz > 0) {
+        const dx = bed[i + 1] - bed[i - 1];
+        const dz = bed[i + N] - bed[i - N];
+        const slope = Math.min(1.4, Math.sqrt(dx * dx + dz * dz) / (2 * l));
+        capacity = 0.012 * (speed - 0.38) * Math.min(1, d * 10) * (0.55 + slope);
+      }
+      let amount = 0;
+      if (load < capacity && bed[i] > -0.92) {
+        const resistance = 1 - sandCompaction[center] * 0.78;
+        const rate = (capacity - load) * resistance;
+        if (rate < 0.0006) continue;
+        amount = -Math.min(0.018, rate) * BED_STEP;
+      } else if (load > capacity) {
+        const settling = Math.min(1, BED_STEP * (1.1 + 0.08 / (d + 0.01)));
+        amount = d <= 0.001 || load < 0.00001 ? load : (load - capacity) * settling;
+      }
+      if (amount === 0) continue;
+      this.exchangeSand(i, center, sandN, sandHeight, sandCompaction, amount);
+      updates?.onBedChange(sx, sz, amount);
+      change.minSX = Math.min(change.minSX, sx - 1);
+      change.maxSX = Math.max(change.maxSX, sx + 1);
+      change.minSZ = Math.min(change.minSZ, sz - 1);
+      change.maxSZ = Math.max(change.maxSZ, sz + 1);
+    }
+    if (wetted) updates?.onWetRow(sz);
+  }
+
+  /** Prepare the surface, flow, foam and suspended-sand textures for rendering. */
   public uploadTextures(): void {
     const N = this.gridSize;
-    const bed = this.bed;
-    const depth = this.depth;
-    const surf = this.surfaceH;
-    const extH = this.extH;
-    const mask = this.extMask;
-    const mask2 = this.extMask2;
+    const { bed, depth, surfaceH, vx, vz, sediment, foam, extMask } = this;
+    const fluid = this.fluidHalfData;
+    const effects = this.foamByteData;
+    let firstWet = N * N;
 
-    // Pass 0: Mark wet cells
-    for (let i = 0; i < N * N; i++) {
-      if (depth[i] > 0.0012) {
-        extH[i] = bed[i] + depth[i];
-        mask[i] = 1;
-      } else {
-        extH[i] = bed[i] - 0.14;
-        mask[i] = 0;
+    for (let i = 0; i < depth.length; i++) {
+      const p = i * 4;
+      const d = depth[i];
+      if (d > 0.0012) {
+        if (firstWet > i) firstWet = i;
+        extMask[i] = 1;
+        surfaceH[i] = bed[i] + d;
+        fluid[p] = encodeHalf(surfaceH[i]);
+        fluid[p + 1] = encodeHalf(d);
+        fluid[p + 2] = encodeHalf(vx[i]);
+        fluid[p + 3] = encodeHalf(vz[i]);
+        effects[p] = (foam[i] * 255 + 0.5) | 0;
+        const load = sediment[i];
+        effects[p + 1] = load ? Math.min(255, (255 * 65 * load / (d + 0.03) + 0.5) | 0) : 0;
+        effects[p + 2] = 255;
+      } else if (extMask[i]) {
+        // Dry vertices outside the shoreline rings stay below even a deep
+        // cut. A coarse bed sample can otherwise poke through a steep bank.
+        surfaceH[i] = -2;
+        fluid[p] = DRY_HEIGHT;
+        fluid[p + 1] = DRY_DEPTH;
+        extMask[i] = 0;
+        fluid[p + 2] = fluid[p + 3] = 0;
+        effects[p] = effects[p + 1] = effects[p + 2] = 0;
       }
     }
 
-    // Pass 1 & 2: Dilate water surface height horizontally across ALL 8 neighbors (including diagonals!)
-    // so EVERY shoreline triangle stays dead-flat horizontally — ZERO jagged sawtooth edges!
-    for (let pass = 0; pass < 2; pass++) {
-      mask2.set(mask);
-      surf.set(extH);
-      for (let fz = 1; fz < N - 1; fz++) {
-        const row = fz * N;
-        for (let fx = 1; fx < N - 1; fx++) {
-          const idx = row + fx;
-          if (mask[idx]) continue;
-          let sum = 0;
-          let wSum = 0;
-          if (mask[idx - 1]) { sum += extH[idx - 1] * 2; wSum += 2; }
-          if (mask[idx + 1]) { sum += extH[idx + 1] * 2; wSum += 2; }
-          if (mask[idx - N]) { sum += extH[idx - N] * 2; wSum += 2; }
-          if (mask[idx + N]) { sum += extH[idx + N] * 2; wSum += 2; }
-          if (mask[idx - N - 1]) { sum += extH[idx - N - 1]; wSum += 1; }
-          if (mask[idx - N + 1]) { sum += extH[idx - N + 1]; wSum += 1; }
-          if (mask[idx + N - 1]) { sum += extH[idx + N - 1]; wSum += 1; }
-          if (mask[idx + N + 1]) { sum += extH[idx + N + 1]; wSum += 1; }
-          if (wSum > 0) {
-            surf[idx] = sum / wSum;
-            mask2[idx] = 1;
+    // Extend only from the preceding ring. This keeps shoreline triangles
+    // level without copying two full heightfields and masks between passes.
+    const startZ = Math.max(0, Math.floor(firstWet / N) - 2);
+    for (let pass = 1; pass <= 2; pass++) {
+      for (let z = startZ; z < N; z++) {
+        for (let x = 0, i = z * N; x < N; x++, i++) {
+          if (extMask[i]) continue;
+          // Reject dry interiors before visiting individual neighbors. The
+          // bounded loop below still decides which samples can contribute.
+          if (x > 0 && x < N - 1 && z > 0 && z < N - 1 &&
+              !(extMask[i - N - 1] | extMask[i - N] | extMask[i - N + 1] |
+                extMask[i - 1] | extMask[i + 1] |
+                extMask[i + N - 1] | extMask[i + N] | extMask[i + N + 1])) continue;
+          let sum = 0, weight = 0;
+          for (let oz = Math.max(-1, -z); oz <= Math.min(1, N - 1 - z); oz++) {
+            for (let ox = Math.max(-1, -x); ox <= Math.min(1, N - 1 - x); ox++) {
+              const j = i + oz * N + ox;
+              if (extMask[j] !== pass) continue;
+              const w = ox === 0 || oz === 0 ? 2 : 1;
+              sum += surfaceH[j] * w;
+              weight += w;
+            }
           }
+          if (weight === 0) continue;
+          surfaceH[i] = sum / weight;
+          extMask[i] = pass + 1;
+          fluid[i * 4] = encodeHalf(surfaceH[i]);
+          // A negative display depth fades the capillary fringe across the
+          // extrapolation rings. The simulated depth itself stays zero.
+          fluid[i * 4 + 1] = encodeHalf(-0.035 * pass);
+          effects[i * 4] = (foam[i] * 255 + 0.5) | 0;
+          effects[i * 4 + 2] = 255;
         }
       }
-      extH.set(surf);
-      mask.set(mask2);
     }
-
-    // Pack into GPU HalfFloat fluidTexture & foamTexture
-    const toHalf = THREE.DataUtils.toHalfFloat;
-    const fHalf = this.fluidHalfData;
-    const fmByte = this.foamByteData;
-    const vx = this.vx;
-    const vz = this.vz;
-    const foam = this.foam;
-
-    for (let i = 0; i < N * N; i++) {
-      const p = i * 4;
-      fHalf[p] = toHalf(surf[i]);
-      fHalf[p + 1] = toHalf(depth[i]);
-      fHalf[p + 2] = toHalf(vx[i]);
-      fHalf[p + 3] = toHalf(vz[i]);
-
-      const spd = Math.min(1, Math.hypot(vx[i], vz[i]) * 0.65);
-      fmByte[p] = Math.round(Math.min(1, foam[i]) * 255);
-      fmByte[p + 1] = Math.round(spd * 255);
-      fmByte[p + 2] = mask[i] ? 255 : 0;
-      fmByte[p + 3] = 255;
-    }
-
     this.fluidTexture.needsUpdate = true;
     this.foamTexture.needsUpdate = true;
   }

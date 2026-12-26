@@ -32,6 +32,20 @@ body,
   z-index: 10;
 }
 
+.frame-stats:not(:empty) {
+  position: fixed;
+  top: calc(78px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: rgb(16 29 40 / 80%);
+  color: white;
+  font: 12px ui-monospace, monospace;
+  white-space: nowrap;
+}
+
 /* Welcome Splash Overlay */
 .splash-overlay {
   position: absolute;

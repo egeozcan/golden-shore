@@ -50,8 +50,8 @@ export interface PropInstance {
   rotationY: number;
   scale: number;
   floats: boolean;
+  drift?: import('three').Vector2;
   mesh: import('three').Object3D;
-  light?: import('three').PointLight;
   phase: number;
 }
 
@@ -61,4 +61,5 @@ export interface GameCallbacks {
   onBlueprintProgress: (done: number, total: number, completed: boolean) => void;
   onToolChange?: () => void;
   onTimeOfDayChange?: (tod: TimeOfDay) => void;
+  onFrameRate?: (fps: number) => void;
 }

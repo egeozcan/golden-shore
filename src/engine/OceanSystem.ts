@@ -3,15 +3,53 @@ import type { LoadedTextures } from './TextureLoader';
 import type { SandField } from './SandField';
 import type { WaterSimulation } from './WaterSimulation';
 
+// One texel contains the four corners of a periodic noise cell. The water
+// shaders can evaluate both partial derivatives with a single texture read.
+function rippleLattice(): THREE.DataTexture {
+  const size = 128;
+  const samples = new Uint8Array(size * size);
+  const corners = new Uint8Array(samples.length * 4);
+  let seed = 173;
+  for (let i = 0; i < samples.length; i++) {
+    seed = Math.imul(1664525, seed) + 1013904223;
+    samples[i] = seed >>> 24;
+  }
+  for (let z = 0; z < size; z++) {
+    const next = ((z + 1) % size) * size;
+    for (let x = 0; x < size; x++) {
+      const i = z * size + x;
+      const right = (x + 1) % size;
+      corners[4 * i] = samples[i];
+      corners[4 * i + 1] = samples[z * size + right];
+      corners[4 * i + 2] = samples[next + x];
+      corners[4 * i + 3] = samples[next + right];
+    }
+  }
+  const texture = new THREE.DataTexture(corners, size, size);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+const rippleNoise = /* glsl */ `
+  uniform sampler2D uLattice;
+  // Value and analytic gradient of a smooth bilinear interpolation.
+  vec3 noiseGradient(vec2 p) {
+    vec4 c = texture2D(uLattice, (floor(p) + 0.5) / vec2(textureSize(uLattice, 0)));
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    vec2 rows = mix(c.xz, c.yw, u.x);
+    return vec3(mix(rows.x, rows.y, u.y),
+                mix(c.y - c.x, c.w - c.z, u.y) * du.x,
+                (rows.y - rows.x) * du.y);
+  }
+`;
+
 /**
- * AAA Unified Photorealistic Refractive Water Renderer:
- * - ONE continuous simulated water domain over the entire 20m x 20m beach cove (181x181 live shallow-water mesh)
- *   stitched seamlessly into the infinite offshore Mediterranean Sea (ZERO moat-vs-ocean cutoff seam!)
- * - Pixel-accurate water depth from 361x361 HalfFloat terrain heightfield (sub-centimeter smooth shorelines!)
- * - True equirectangular panoramic sky & cloud Fresnel reflections
- * - Dual-phase flow-map advected capillary ripples that visibly STREAM downhill & through canals along (vx, vz)!
- * - Physical Beer-Lambert optical clarity: crystal-clear over shallow golden sand -> jade -> deep sapphire!
- * - Dynamic velocity/wave-front cellular lacy seafoam & twilight bioluminescence
+ * Displace the cove mesh from the simulated free surface and clip it to
+ * the finer sand heightfield. Offshore waves share the cove's boundary
+ * forcing. Flow drives ripples, foam, sediment tint and twilight glow.
  */
 export class OceanSystem {
   public readonly coveWaterMesh: THREE.Mesh;
@@ -48,8 +86,11 @@ export class OceanSystem {
     seabed.receiveShadow = true;
     scene.add(seabed);
 
+    const lattice = rippleLattice();
     const makeUniforms = () => ({
+      uLattice: { value: lattice },
       uTime: { value: 0 },
+      uCellSize: { value: waterSim.cellSize },
       uSunDir: { value: new THREE.Vector3(0.4, 0.7, -0.5).normalize() },
       uSunColor: { value: new THREE.Color('#fff5db') },
       uSkyDay: { value: textures.skyDay },
@@ -72,7 +113,7 @@ export class OceanSystem {
 
     this.coveUniforms = makeUniforms();
 
-    // 1. Live Simulated Playable Cove Water Mesh (181x181 over 20m x 20m — exact 1:1 with WaterSimulation!)
+    // 1. Live Simulated Playable Cove Water Mesh (241x241 over 20m x 20m — exact 1:1 with WaterSimulation!)
     const FN = waterSim.gridSize;
     this.coveWaterGeo = new THREE.PlaneGeometry(waterSim.worldSize, waterSim.worldSize, FN - 1, FN - 1);
     this.coveWaterGeo.rotateX(-Math.PI / 2);
@@ -83,12 +124,28 @@ export class OceanSystem {
       depthTest: true,
       uniforms: this.coveUniforms,
       vertexShader: /* glsl */ `
+        uniform sampler2D uFluidTex;
+        uniform float uCellSize;
         varying vec3 vWorldPos;
         varying vec2 vFieldUv;
+        varying vec4 vFlowSlope;
         void main() {
           vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
           vFieldUv = (wp.xz + 10.0) / 20.0;
+          vec2 du = 1.0 / vec2(textureSize(uFluidTex, 0));
+          vec2 uv = vFieldUv + (0.5 - vFieldUv) * du;
+          vec4 fluid = texture2D(uFluidTex, uv);
+          wp.y = fluid.r;
+          vWorldPos = wp.xyz;
+          // Sample the free-surface gradient once per grid vertex. Dry
+          // neighbors must not introduce normals pointing up the banks.
+          vec2 l = texture2D(uFluidTex, uv - vec2(du.x, 0.0)).rg;
+          vec2 r = texture2D(uFluidTex, uv + vec2(du.x, 0.0)).rg;
+          vec2 t = texture2D(uFluidTex, uv - vec2(0.0, du.y)).rg;
+          vec2 b = texture2D(uFluidTex, uv + vec2(0.0, du.y)).rg;
+          float dx = min(l.g, r.g) > 0.003 ? r.r - l.r : 0.0;
+          float dz = min(t.g, b.g) > 0.003 ? b.r - t.r : 0.0;
+          vFlowSlope = vec4(fluid.ba, vec2(dx, dz) / (2.0 * uCellSize));
           gl_Position = projectionMatrix * viewMatrix * wp;
         }
       `,
@@ -109,37 +166,13 @@ export class OceanSystem {
         uniform float uFogDensity;
         uniform float uBiolum;
         uniform sampler2D uTerrainTex;
-        uniform sampler2D uFluidTex;
         uniform sampler2D uFoamTex;
+        varying vec4 vFlowSlope;
 
         varying vec3 vWorldPos;
         varying vec2 vFieldUv;
 
-        float hash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-        }
-
-        float vnoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
-            f.y
-          );
-        }
-
-        float fbm(vec2 p) {
-          float v = 0.0;
-          float a = 0.5;
-          for (int i = 0; i < 4; i++) {
-            v += a * vnoise(p);
-            p = p * 2.04 + vec2(11.3, 7.1);
-            a *= 0.5;
-          }
-          return v;
-        }
+        ${rippleNoise}
 
         // High-frequency directional streaky whitewater spray (ZERO coarse cow-print camo blotches!)
         float frothNoise(vec3 wp, vec2 vel, float t) {
@@ -148,9 +181,9 @@ export class OceanSystem {
           float along = dot(wp.xz, flowDir) - wp.y * 1.9;
           float across = dot(wp.xz, perpDir);
           // Fine wispy vertical/flow-aligned water threads + micro-mist bubbles
-          float s1 = vnoise(vec2(across * 16.5, along * 3.2 - t * 4.2));
-          float s2 = vnoise(vec2(across * 31.0 + 4.3, along * 6.5 - t * 6.0));
-          float mist = vnoise(wp.xz * 22.0 + vec2(wp.y * 18.0, -t * 3.8));
+          float s1 = noiseGradient(vec2(across * 16.5, along * 3.2 - t * 4.2)).x;
+          float s2 = noiseGradient(vec2(across * 31.0 + 4.3, along * 6.5 - t * 6.0)).x;
+          float mist = noiseGradient(wp.xz * 22.0 + vec2(wp.y * 18.0, -t * 3.8)).x;
           return s1 * 0.44 + s2 * 0.34 + mist * 0.22;
         }
 
@@ -167,8 +200,9 @@ export class OceanSystem {
         }
 
         // Fast dual-phase flow-map advected micro-ripples so ripples visibly FLOW downhill along (vx, vz)!
-        float rippleHeight(vec2 uv, float t) {
-          return vnoise(uv) * 0.62 + vnoise(uv * 2.35 + vec2(t * 0.42, -t * 0.34)) * 0.38;
+        vec2 rippleSlope(vec2 uv, float t) {
+          vec2 small = noiseGradient(uv * 2.35 + vec2(t * 0.42, -t * 0.34)).yz;
+          return noiseGradient(uv).yz * 0.62 + small * (2.35 * 0.38);
         }
 
         vec3 flowAdvectedNormal(vec2 wp, vec2 vel, float t) {
@@ -181,52 +215,23 @@ export class OceanSystem {
           vec2 uv0 = wp * 2.3 - flow * p0 * 1.45;
           vec2 uv1 = wp * 2.3 - flow * p1 * 1.45 + vec2(5.7, 3.3);
 
-          float eps = 0.085;
-          float h0C = rippleHeight(uv0, t);
-          float h0X = rippleHeight(uv0 + vec2(eps, 0.0), t);
-          float h0Z = rippleHeight(uv0 + vec2(0.0, eps), t);
-
-          float h1C = rippleHeight(uv1, -t);
-          float h1X = rippleHeight(uv1 + vec2(eps, 0.0), -t);
-          float h1Z = rippleHeight(uv1 + vec2(0.0, eps), -t);
-
-          float dx = mix(h0C - h0X, h1C - h1X, blend);
-          float dz = mix(h0C - h0Z, h1C - h1Z, blend);
-          float amp = 1.15 + min(1.8, speed * 1.2);
-          return normalize(vec3(dx * amp, 1.0, dz * amp));
+          vec2 slope = mix(rippleSlope(uv0, t), rippleSlope(uv1, -t), blend);
+          slope *= -0.085 * (1.15 + min(1.8, speed * 1.2));
+          return normalize(vec3(slope.x, 1.0, slope.y));
         }
 
         void main() {
-          vec2 uv = clamp(vFieldUv, 0.002, 0.998);
-          vec4 fluid = texture2D(uFluidTex, uv);
+          vec2 uv = vFieldUv + (0.5 - vFieldUv) / vec2(textureSize(uFoamTex, 0));
+          vec2 terrainUv = vFieldUv + (0.5 - vFieldUv) / vec2(textureSize(uTerrainTex, 0));
           vec4 foamSample = texture2D(uFoamTex, uv);
-          float terrainH = texture2D(uTerrainTex, uv).r;
-
           float wetMask = foamSample.b;
-          // Sub-centimeter pixel-accurate water depth against the 361x361 sand heightfield!
-          // Using pixelDepth (not coarse 181x181 simDepth threshold!) eliminates ALL shoreline sawtooth zig-zags!
-          float pixelDepth = vWorldPos.y - terrainH;
+          float pixelDepth = vWorldPos.y - texture2D(uTerrainTex, terrainUv).r;
+          if (wetMask < 0.05 || pixelDepth < 0.001) discard;
 
-          if (wetMask < 0.05 || pixelDepth < 0.001) {
-            discard;
-          }
-
-          vec2 vel = fluid.ba;
+          vec2 vel = vFlowSlope.xy;
           float speed = length(vel);
-
-          // Real physical wave slope normal from simulated water surface H = bed + depth!
-          float du = 1.0 / 180.0;
-          float hL = texture2D(uFluidTex, clamp(uv - vec2(du, 0.0), 0.002, 0.998)).r;
-          float hR = texture2D(uFluidTex, clamp(uv + vec2(du, 0.0), 0.002, 0.998)).r;
-          float hT = texture2D(uFluidTex, clamp(uv - vec2(0.0, du), 0.002, 0.998)).r;
-          float hB = texture2D(uFluidTex, clamp(uv + vec2(0.0, du), 0.002, 0.998)).r;
-          float dL = texture2D(uFluidTex, clamp(uv - vec2(du, 0.0), 0.002, 0.998)).g;
-          float dR = texture2D(uFluidTex, clamp(uv + vec2(du, 0.0), 0.002, 0.998)).g;
-          float dT = texture2D(uFluidTex, clamp(uv - vec2(0.0, du), 0.002, 0.998)).g;
-          float dB = texture2D(uFluidTex, clamp(uv + vec2(0.0, du), 0.002, 0.998)).g;
-          // Only take slope across actually wet neighbors so shoreline edges stay silky smooth!
-          float sx = (dL > 0.003 && dR > 0.003) ? (hR - hL) / (2.0 * 0.1111) : 0.0;
-          float sz = (dT > 0.003 && dB > 0.003) ? (hB - hT) / (2.0 * 0.1111) : 0.0;
+          float sx = vFlowSlope.z;
+          float sz = vFlowSlope.w;
           vec3 waveSlopeN = normalize(vec3(-clamp(sx, -1.2, 1.2) * 0.95, 1.0, -clamp(sz, -1.2, 1.2) * 0.95));
 
           // Combine physical wave normal with flow-advected micro-capillary ripples!
@@ -245,6 +250,10 @@ export class OceanSystem {
           float optDepth = clamp(pixelDepth, 0.0, 1.8);
           float deepMix = 1.0 - exp(-optDepth * 1.28);
           vec3 waterBody = mix(uWaterShallow, uWaterDeep, deepMix);
+          // Local suspended sand scatters warm light until it settles out.
+          float turbidity = foamSample.g;
+          vec3 silt = mix(vec3(0.64, 0.48, 0.25), vec3(0.30, 0.29, 0.19), deepMix);
+          waterBody = mix(waterBody, silt * uSkyTint, 0.48 * turbidity);
 
           // Sunlit turquoise subsurface scattering + aerated bright aqua glow on rushing waterfalls/streams!
           float steepFlow = clamp(abs(sx) + abs(sz), 0.0, 1.5);
@@ -271,7 +280,7 @@ export class OceanSystem {
           float foam = 0.0;
           if (simFoam > 0.08 || speed > 0.26 || isOceanZone > 0.05 || steepFlow > 0.35) {
             float froth = frothNoise(vWorldPos, vel, uTime);
-            float surfEdge = smoothstep(0.10, 0.014, optDepth) * smoothstep(0.002, 0.024, optDepth) * isOceanZone;
+            float surfEdge = (1.0 - smoothstep(0.014, 0.10, optDepth)) * smoothstep(0.002, 0.024, optDepth) * isOceanZone;
             float surfFoam = surfEdge * smoothstep(0.32, 0.74, froth + 0.14) * 0.62;
 
             // Bright feathery streaks flowing smoothly down waterfalls & fast canals
@@ -295,13 +304,15 @@ export class OceanSystem {
           // Shallow 0.45m sunlit moats stay translucent (~58-68% alpha) so golden sand & caustics glow through!
           float edgeFeather = smoothstep(0.001, 0.026, optDepth) * smoothstep(0.05, 0.34, wetMask);
           float depthAlpha = 1.0 - exp(-optDepth * 1.48);
-          float alpha = edgeFeather * clamp(depthAlpha * 0.68 + fresnel * 0.46 + foam * 0.58 + aeration * 0.22, 0.0, 0.94);
+          float alpha = edgeFeather * clamp(depthAlpha * 0.68 + turbidity * 0.24 + fresnel * 0.46 + foam * 0.58 + aeration * 0.22, 0.0, 0.94);
 
           float dist = length(cameraPosition - vWorldPos);
           float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
           color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
           gl_FragColor = vec4(color, alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     });
@@ -367,29 +378,21 @@ export class OceanSystem {
         varying vec3 vWorldPos;
         varying float vWaveCrest;
 
-        float hash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-        }
-        float vnoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
-            f.y
-          );
-        }
-        float fbm(vec2 p) {
-          float v = 0.0;
-          float a = 0.5;
+        ${rippleNoise}
+
+        vec3 oceanNoise(vec2 p) {
+          vec3 sum = vec3(0.0);
+          float amplitude = 0.5;
+          float frequency = 1.0;
           for (int i = 0; i < 4; i++) {
-            v += a * vnoise(p);
+            sum += noiseGradient(p) * amplitude * vec3(1.0, frequency, frequency);
             p = p * 2.05 + vec2(13.1, 7.7);
-            a *= 0.5;
+            amplitude *= 0.5;
+            frequency *= 2.05;
           }
-          return v;
+          return sum;
         }
+
         vec3 sampleSkyRefl(vec3 R) {
           vec3 dir = normalize(vec3(R.x, max(0.02, R.y), R.z));
           float u = atan(dir.x, dir.z) / 6.2831853 + 0.5 + uTime * 0.0012;
@@ -399,13 +402,10 @@ export class OceanSystem {
         }
 
         void main() {
-          float eps = 0.09;
           vec2 p1 = vWorldPos.xz * 0.58 + vec2(uTime * 0.14, uTime * 0.28);
           vec2 p2 = vWorldPos.xz * 1.55 + vec2(-uTime * 0.2, uTime * 0.24);
-          float hC = fbm(p1) * 0.6 + fbm(p2) * 0.4;
-          float hX = fbm(p1 + vec2(eps, 0.0)) * 0.6 + fbm(p2 + vec2(eps, 0.0)) * 0.4;
-          float hZ = fbm(p1 + vec2(0.0, eps)) * 0.6 + fbm(p2 + vec2(0.0, eps)) * 0.4;
-          vec3 N = normalize(vec3((hC - hX) * 2.1, 1.0, (hC - hZ) * 2.1));
+          vec2 slope = -0.09 * 2.1 * (oceanNoise(p1).yz * 0.6 + oceanNoise(p2).yz * 0.4);
+          vec3 N = normalize(vec3(slope.x, 1.0, slope.y));
 
           vec3 V = normalize(cameraPosition - vWorldPos);
           vec3 L = normalize(uSunDir);
@@ -424,7 +424,7 @@ export class OceanSystem {
           float spec = pow(max(dot(N, H), 0.0), 100.0) * 0.4 + pow(max(dot(N, H), 0.0), 520.0) * 3.4;
           color += uSunColor * spec * smoothstep(0.0, 0.14, L.y);
 
-          float foamNoise = fbm(vWorldPos.xz * 1.8 + vec2(0.0, uTime * 0.36));
+          float foamNoise = oceanNoise(vWorldPos.xz * 1.8 + vec2(0.0, uTime * 0.36)).x;
           float crestFoam = smoothstep(0.74, 0.96, vWaveCrest * 0.58 + foamNoise * 0.54) * 0.34;
           vec3 foamCol = mix(vec3(0.94, 0.96, 0.98), uSkyHorizon, 0.45);
           color = mix(color, foamCol, crestFoam);
@@ -438,6 +438,8 @@ export class OceanSystem {
           color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
           gl_FragColor = vec4(color, 0.97);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     });
@@ -471,29 +473,7 @@ export class OceanSystem {
     skyTint: THREE.Color,
     skyBrightness: number
   ): void {
-    // Advance real shallow-water fluid physics + coupled hydraulic sand erosion & wetting!
-    const simResult = this.waterSim.step(
-      elapsed,
-      dt,
-      this.sandField.height,
-      this.sandField.wetness,
-      this.sandField.compaction,
-      this.sandField.gridSize
-    );
-
-    if (simResult.sandDirty && simResult.maxSX >= simResult.minSX) {
-      this.sandField.markDirty(simResult.minSX, simResult.maxSX, simResult.minSZ, simResult.maxSZ);
-    }
-
-    // Sync the 181x181 live water mesh vertices directly to the extrapolated physical water surface!
-    const posAttr = this.coveWaterGeo.attributes.position as THREE.BufferAttribute;
-    const pos = posAttr.array as Float32Array;
-    const surf = this.waterSim.surfaceH;
-    const count = surf.length;
-    for (let i = 0; i < count; i++) {
-      pos[i * 3 + 1] = surf[i];
-    }
-    posAttr.needsUpdate = true;
+    const surge = this.sandField.stepWater(elapsed, dt);
 
     for (const u of [this.coveUniforms, this.offshoreUniforms]) {
       u.uTime.value = elapsed;
@@ -505,7 +485,7 @@ export class OceanSystem {
       (u.uWaterDeep.value as THREE.Color).copy(waterDeep);
       (u.uFogColor.value as THREE.Color).copy(fogColor);
       u.uFogDensity.value = fogDensity;
-      u.uWaveSurge.value = simResult.surge;
+      u.uWaveSurge.value = surge;
       u.uBiolum.value = biolum;
       u.uSunsetMix.value = sunsetMix;
       (u.uSkyTint.value as THREE.Color).copy(skyTint);

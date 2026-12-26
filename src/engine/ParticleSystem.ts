@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { LoadedTextures } from './TextureLoader';
+import type { SandField } from './SandField';
 
 interface Particle {
   active: boolean;
@@ -26,16 +27,16 @@ interface Particle {
  */
 export class ParticleSystem {
   private readonly maxParticles = 900;
+  private readonly sand: SandField;
   private readonly particles: Particle[] = [];
   private cursor = 0;
 
-  private readonly softGeo: THREE.BufferGeometry;
+  private readonly pixelRatio = { value: 1 };
   private readonly softPos: Float32Array;
   private readonly softCol: Float32Array;
   private readonly softSize: Float32Array;
   private readonly softPoints: THREE.Points;
 
-  private readonly sparkGeo: THREE.BufferGeometry;
   private readonly sparkPos: Float32Array;
   private readonly sparkCol: Float32Array;
   private readonly sparkSize: Float32Array;
@@ -48,7 +49,8 @@ export class ParticleSystem {
   private readonly fireflyPoints: THREE.Points;
   private readonly fireflyMat: THREE.PointsMaterial;
 
-  constructor(scene: THREE.Scene, textures: LoadedTextures) {
+  constructor(scene: THREE.Scene, textures: LoadedTextures, sand: SandField) {
+    this.sand = sand;
     for (let i = 0; i < this.maxParticles; i++) {
       this.particles.push({
         active: false,
@@ -74,10 +76,9 @@ export class ParticleSystem {
       const pos = new Float32Array(this.maxParticles * 3);
       const col = new Float32Array(this.maxParticles * 3);
       const sz = new Float32Array(this.maxParticles);
-      pos.fill(-999);
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-      geo.setAttribute('aSize', new THREE.BufferAttribute(sz, 1));
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3).setUsage(THREE.DynamicDrawUsage));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(sz, 1).setUsage(THREE.DynamicDrawUsage));
 
       const mat = new THREE.ShaderMaterial({
         transparent: true,
@@ -85,7 +86,7 @@ export class ParticleSystem {
         blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
         uniforms: {
           uMap: { value: tex },
-          uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+          uPixelRatio: this.pixelRatio,
         },
         vertexShader: /* glsl */ `
           attribute float aSize;
@@ -114,18 +115,16 @@ export class ParticleSystem {
       points.frustumCulled = false;
       points.renderOrder = 10;
       scene.add(points);
-      return { geo, pos, col, sz, points };
+      return { pos, col, sz, points };
     };
 
     const soft = createPointCloud(textures.softCircle, false);
-    this.softGeo = soft.geo;
     this.softPos = soft.pos;
     this.softCol = soft.col;
     this.softSize = soft.sz;
     this.softPoints = soft.points;
 
     const spark = createPointCloud(textures.sparkle, true);
-    this.sparkGeo = spark.geo;
     this.sparkPos = spark.pos;
     this.sparkCol = spark.col;
     this.sparkSize = spark.sz;
@@ -157,6 +156,10 @@ export class ParticleSystem {
     this.fireflyPoints = new THREE.Points(this.fireflyGeo, this.fireflyMat);
     this.fireflyPoints.renderOrder = 12;
     scene.add(this.fireflyPoints);
+  }
+
+  public setPixelRatio(ratio: number): void {
+    this.pixelRatio.value = ratio;
   }
 
   private spawn(p: Partial<Particle>): void {
@@ -327,20 +330,28 @@ export class ParticleSystem {
     this.emitSparkleBurst(wx, wy + 0.8, wz, 28);
   }
 
+  private drawLive(points: THREE.Points, count: number): void {
+    points.visible = count > 0;
+    if (!count) return;
+    const geo = points.geometry;
+    geo.setDrawRange(0, count);
+    for (const name in geo.attributes) {
+      const attr = geo.attributes[name] as THREE.BufferAttribute;
+      attr.clearUpdateRanges();
+      attr.addUpdateRange(0, count * attr.itemSize);
+      attr.needsUpdate = true;
+    }
+  }
+
   public update(elapsed: number, dt: number, twilightFactor: number): void {
+    let sparks = 0, soft = 0;
     for (let i = 0; i < this.maxParticles; i++) {
       const p = this.particles[i];
-      if (!p.active) {
-        this.softSize[i] = 0;
-        this.sparkSize[i] = 0;
-        continue;
-      }
+      if (!p.active) continue;
 
       p.age += dt;
       if (p.age >= p.life) {
         p.active = false;
-        this.softSize[i] = 0;
-        this.sparkSize[i] = 0;
         continue;
       }
 
@@ -348,46 +359,54 @@ export class ParticleSystem {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.z += p.vz * dt;
+      if (p.vy < 0 && (p.kind === 'water' || p.kind === 'sand')) {
+        const ground = this.sand.getHeightAt(p.x, p.z);
+        const water = this.sand.waterSim;
+        const level = water.getWaterSurfaceAt(p.x, p.z);
+        if (p.y <= Math.max(ground, level)) {
+          p.active = false;
+          if (level > ground && water.getWaterDepthAt(p.x, p.z) > 0.003) {
+            // The tool already supplied the volume. Droplets and shovel
+            // clumps only contribute momentum when they actually land.
+            water.disturbSurface(p.x, p.z, 0.14, Math.min(0.13, -p.vy * p.size * 0.2));
+          }
+          continue;
+        }
+      }
       if (p.kind === 'bubble') {
         p.x += Math.sin(elapsed * 3.5 + i) * 0.45 * dt;
         p.z += Math.cos(elapsed * 2.9 + i) * 0.45 * dt;
       }
 
       const fade = 1 - p.age / p.life;
-      const i3 = i * 3;
       if (p.kind === 'sparkle') {
+        const i3 = sparks * 3;
         this.sparkPos[i3] = p.x;
         this.sparkPos[i3 + 1] = p.y;
         this.sparkPos[i3 + 2] = p.z;
         this.sparkCol[i3] = p.r * fade;
         this.sparkCol[i3 + 1] = p.g * fade;
         this.sparkCol[i3 + 2] = p.b * fade;
-        this.sparkSize[i] = p.size * (0.45 + fade * 0.85);
-        this.softSize[i] = 0;
+        this.sparkSize[sparks++] = p.size * (0.45 + fade * 0.85);
       } else {
+        const i3 = soft * 3;
         this.softPos[i3] = p.x;
         this.softPos[i3 + 1] = p.y;
         this.softPos[i3 + 2] = p.z;
         this.softCol[i3] = p.r;
         this.softCol[i3 + 1] = p.g;
         this.softCol[i3 + 2] = p.b;
-        this.softSize[i] = p.size * (p.kind === 'bubble' ? Math.sin(fade * Math.PI) * 1.15 : fade);
-        this.sparkSize[i] = 0;
+        this.softSize[soft++] = p.size * (p.kind === 'bubble' ? Math.sin(fade * Math.PI) * 1.15 : fade);
       }
     }
 
-    this.softGeo.attributes.position.needsUpdate = true;
-    this.softGeo.attributes.color.needsUpdate = true;
-    this.softGeo.attributes.aSize.needsUpdate = true;
-    this.sparkGeo.attributes.position.needsUpdate = true;
-    this.sparkGeo.attributes.color.needsUpdate = true;
-    this.sparkGeo.attributes.aSize.needsUpdate = true;
-    this.softPoints.visible = true;
-    this.sparkPoints.visible = true;
+    this.drawLive(this.softPoints, soft);
+    this.drawLive(this.sparkPoints, sparks);
 
     // Update soft warm twilight firefly bokeh orbs
     this.fireflyMat.opacity = Math.max(0, twilightFactor * 0.72);
-    if (twilightFactor > 0.02) {
+    this.fireflyPoints.visible = twilightFactor > 0.02;
+    if (this.fireflyPoints.visible) {
       const posArr = this.fireflyGeo.attributes.position.array as Float32Array;
       for (let i = 0; i < this.fireflyCount; i++) {
         const bx = this.fireflySeeds[i * 4];

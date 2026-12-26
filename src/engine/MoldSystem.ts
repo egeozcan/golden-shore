@@ -1,16 +1,14 @@
 import * as THREE from 'three';
 import type { LoadedTextures } from './TextureLoader';
 import type { MoldId } from '../types';
+import type { MoldShape } from './MoldShape';
 import type { SandField } from './SandField';
 import type { ParticleSystem } from './ParticleSystem';
 
 interface ActiveBucketAnim {
   bucket: THREE.Group;
-  wx: number;
-  wz: number;
+  shape: MoldShape;
   baseY: number;
-  moldId: MoldId;
-  rotationY: number;
   elapsed: number;
   stamped: boolean;
 }
@@ -31,13 +29,8 @@ const BUCKET_COLORS: Record<MoldId, number> = {
 };
 
 /**
- * 100% Modifiable Real-Sand Bucket Mold System:
- * - Solid double-walled ribbed LatheGeometry beach buckets with pat-pat-PLOP reveal animation
- * - ZERO static unmodifiable castle meshes! Every single tower, royal keep, wall, pyramid, and
- *   sea turtle is sculpted DIRECTLY into the 361x361 deformable SandField so kids can dig right
- *   through towers, slice walls in half, pour sand over castles, rake them, smooth them, or erode them!
- * - For the Sea Turtle mold, places 2 tiny glossy beach-pebble eyes that dynamically follow the live
- *   sand height (and tumble/vanish naturally if you dig away the turtle's head!).
+ * Prepare each mold as the bucket descends and press it into the live sand
+ * on contact. Only the bucket and the turtle's pebble eyes are separate meshes.
  */
 export class MoldSystem {
   public readonly crownGroup = new THREE.Group();
@@ -46,10 +39,12 @@ export class MoldSystem {
   private readonly sandField: SandField;
   private readonly particles: ParticleSystem;
   private readonly pebbleEyeMat: THREE.MeshPhysicalMaterial;
+  private readonly eyeGeometry = new THREE.SphereGeometry(0.052, 14, 12);
+  private readonly buckets = new Map<MoldId, THREE.Group>();
 
   private activeAnim: ActiveBucketAnim | null = null;
   private readonly turtleEyes: DynamicPebbleEye[] = [];
-  private lastStampTime = 0;
+  private lastStampTime = -Infinity;
 
   constructor(
     scene: THREE.Scene,
@@ -61,6 +56,9 @@ export class MoldSystem {
     this.sandField = sandField;
     this.particles = particles;
     this.scene.add(this.crownGroup);
+    for (const id of Object.keys(BUCKET_COLORS) as MoldId[]) {
+      this.buckets.set(id, this.createSolidRibbedBucketMesh(id));
+    }
 
     this.pebbleEyeMat = new THREE.MeshPhysicalMaterial({
       color: new THREE.Color('#1e2228'),
@@ -76,27 +74,26 @@ export class MoldSystem {
   }
 
   public clearAllDetails(): void {
-    this.finishActiveBucketImmediate();
+    this.cancelStamp();
     for (const e of this.turtleEyes) {
       this.crownGroup.remove(e.mesh);
     }
     this.turtleEyes.length = 0;
   }
 
+  public cancelStamp(): void {
+    if (!this.activeAnim) return;
+    this.scene.remove(this.activeAnim.bucket);
+    this.activeAnim = null;
+  }
+
   private finishActiveBucketImmediate(): void {
     if (!this.activeAnim) return;
     if (!this.activeAnim.stamped) {
       this.activeAnim.stamped = true;
-      this.finalizeStamp(
-        this.activeAnim.wx,
-        this.activeAnim.wz,
-        this.activeAnim.moldId,
-        this.activeAnim.rotationY,
-        false
-      );
+      this.finalizeStamp(this.activeAnim.shape, false);
     }
-    this.scene.remove(this.activeAnim.bucket);
-    this.activeAnim = null;
+    this.cancelStamp();
   }
 
   /** Everything is real SandField geometry now, so no separate fake crown height override is needed! */
@@ -118,6 +115,12 @@ export class MoldSystem {
       this.finishActiveBucketImmediate();
     }
 
+    const shape = this.sandField.prepareMold(wx, wz, moldId, rotationY);
+    if (instant) {
+      this.finalizeStamp(shape, false);
+      return true;
+    }
+
     let highestRim = this.sandField.getHeightAt(wx, wz);
     for (let i = 0; i < 8; i++) {
       const a = (i / 8) * Math.PI * 2;
@@ -128,36 +131,24 @@ export class MoldSystem {
     }
     const baseY = Math.max(0.24, Math.min(this.sandField.getBaseHeightAt(wx, wz) + 0.45, highestRim));
 
-    if (instant) {
-      this.finalizeStamp(wx, wz, moldId, rotationY, false);
-      return true;
-    }
-
-    const bucket = this.createSolidRibbedBucketMesh(moldId);
+    const bucket = this.buckets.get(moldId)!;
     bucket.position.set(wx, baseY + 1.9, wz);
-    bucket.rotation.y = rotationY;
+    bucket.rotation.set(0, rotationY, 0);
+    bucket.scale.setScalar(1);
     this.scene.add(bucket);
 
     this.activeAnim = {
       bucket,
-      wx,
-      wz,
+      shape,
       baseY,
-      moldId,
-      rotationY,
       elapsed: 0,
       stamped: false,
     };
     return true;
   }
 
-  private finalizeStamp(
-    wx: number,
-    wz: number,
-    moldId: MoldId,
-    rotationY: number,
-    emitFX: boolean
-  ): void {
+  private finalizeStamp(shape: MoldShape, emitFX: boolean): void {
+    const { wx, wz, moldId, rotationY } = shape;
     // Remove any previous turtle pebble eyes within overlapping mold radius
     for (let i = this.turtleEyes.length - 1; i >= 0; i--) {
       const e = this.turtleEyes[i];
@@ -167,7 +158,7 @@ export class MoldSystem {
       }
     }
 
-    const { baseY } = this.sandField.stampMold(wx, wz, moldId, rotationY);
+    const { baseY } = this.sandField.applyMold(shape);
 
     // Optional cute tiny real beach-pebble eyes placed symmetrically right onto the sculpted sand turtle's head!
     if (moldId === 'turtle') {
@@ -180,7 +171,7 @@ export class MoldSystem {
         const ex = wx + lx * cosR - lz * sinR;
         const ez = wz + lx * sinR + lz * cosR;
         const ey = this.sandField.getHeightAt(ex, ez) + 0.022;
-        const eye = new THREE.Mesh(new THREE.SphereGeometry(0.052, 14, 12), this.pebbleEyeMat);
+        const eye = new THREE.Mesh(this.eyeGeometry, this.pebbleEyeMat);
         eye.scale.set(1.0, 0.78, 1.0);
         eye.position.set(ex, ey, ez);
         eye.castShadow = true;
@@ -277,6 +268,7 @@ export class MoldSystem {
       const a = this.activeAnim;
       a.elapsed += dt;
       const t = a.elapsed;
+      if (!a.stamped) a.shape.prepare(t / 0.3);
 
       if (t < 0.16) {
         const u = t / 0.16;
@@ -289,15 +281,14 @@ export class MoldSystem {
       } else {
         if (!a.stamped) {
           a.stamped = true;
-          this.finalizeStamp(a.wx, a.wz, a.moldId, a.rotationY, true);
+          this.finalizeStamp(a.shape, true);
         }
         const u = (t - 0.34) / 0.32;
         a.bucket.scale.set(1, 1, 1);
         a.bucket.position.y = a.baseY + Math.pow(u, 1.5) * 3.4;
         a.bucket.rotation.z = Math.sin(u * Math.PI) * 0.08;
         if (u >= 1) {
-          this.scene.remove(a.bucket);
-          this.activeAnim = null;
+          this.cancelStamp();
         }
       }
     }
